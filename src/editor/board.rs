@@ -37,6 +37,18 @@ const SWATCH: i32 = 24;
 // Palette offered by v1. The first entry is the default ink.
 const COLORS: [[u8; 3]; 4] = [DEFAULT_COLOR, [206, 68, 58], [38, 110, 214], [44, 154, 88]];
 
+// Paper colours. Changing one is an undoable edit like any stroke.
+const BACKGROUNDS: [[u8; 3]; 4] = [
+    [255, 255, 255],
+    [247, 243, 231],
+    [34, 36, 42],
+    [42, 55, 68],
+];
+
+// Bound the in-memory history so a long drawing session cannot grow without
+// limit. The oldest edit falls off first.
+const HISTORY_LIMIT: usize = 200;
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Tool {
@@ -81,6 +93,17 @@ struct OpenBoard {
     board: Board,
     dirty: bool,
     current: Option<Stroke>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+}
+
+// One reversible edit. Storing the inverse payload (rather than whole-board
+// snapshots) keeps history cheap even when a board has many strokes.
+#[derive(Clone, Debug)]
+enum Edit {
+    Stroke(Stroke),
+    Clear(Vec<Stroke>),
+    Background { before: [u8; 3], after: [u8; 3] },
 }
 
 static OPEN: RwLock<Option<OpenBoard>> = RwLock::new(None);
@@ -134,6 +157,8 @@ pub fn open(note_path: &Path) -> bool {
         board,
         dirty: false,
         current: None,
+        undo: Vec::new(),
+        redo: Vec::new(),
     });
     true
 }
@@ -249,17 +274,29 @@ enum Action {
     Pen,
     Eraser,
     Clear,
+    Undo,
+    Redo,
     Color([u8; 3]),
+    Background([u8; 3]),
 }
 
-fn actions() -> Vec<(Action, i32)> {
+// (action, base width, extra gap before this control)
+const UNDO_W: i32 = 54;
+const REDO_W: i32 = 54;
+
+fn actions() -> Vec<(Action, i32, bool)> {
     let mut out = vec![
-        (Action::Pen, PEN_W),
-        (Action::Eraser, ERASER_W),
-        (Action::Clear, CLEAR_W),
+        (Action::Pen, PEN_W, false),
+        (Action::Eraser, ERASER_W, false),
+        (Action::Clear, CLEAR_W, false),
+        (Action::Undo, UNDO_W, true),
+        (Action::Redo, REDO_W, false),
     ];
-    for color in COLORS {
-        out.push((Action::Color(color), SWATCH));
+    for (i, color) in COLORS.into_iter().enumerate() {
+        out.push((Action::Color(color), SWATCH, i == 0));
+    }
+    for (i, color) in BACKGROUNDS.into_iter().enumerate() {
+        out.push((Action::Background(color), SWATCH, i == 0));
     }
     out
 }
@@ -270,9 +307,9 @@ fn action_rects(rect: (i32, i32, i32, i32)) -> Vec<(Action, (i32, i32, i32, i32)
     let y = rect.1 + (toolbar_h() - bh) / 2;
     let mut x = rect.0 + config::scaled_size(SIDE_PAD);
     let mut out = Vec::new();
-    for (i, (action, width)) in actions().into_iter().enumerate() {
-        if i == 3 {
-            // A small visual gap between the tool buttons and the palette.
+    for (action, width, gap_before) in actions() {
+        if gap_before {
+            // A small visual gap between toolbar groups.
             x += config::scaled_size(8);
         }
         let w = config::scaled_size(width);
@@ -295,17 +332,133 @@ fn apply(action: Action) {
             // Choosing ink is an implicit "I want to draw" gesture.
             *TOOL.write().unwrap() = Tool::Pen;
         }
-        Action::Clear => {
-            {
-                let mut open = OPEN.write().unwrap();
-                if let Some(open) = open.as_mut() {
-                    open.board.strokes.clear();
-                    open.current = None;
-                    open.dirty = true;
-                }
+        Action::Clear => clear_board(),
+        Action::Undo => undo(),
+        Action::Redo => redo(),
+        Action::Background(color) => set_background(color),
+    }
+}
+
+// Record a new edit, discarding the redo branch.
+fn record(open: &mut OpenBoard, edit: Edit) {
+    if open.undo.len() >= HISTORY_LIMIT {
+        open.undo.remove(0);
+    }
+    open.undo.push(edit);
+    open.redo.clear();
+}
+
+// Apply an edit forward (redo) or backward (undo).
+fn apply_edit(board: &mut Board, edit: &Edit, forward: bool) {
+    match edit {
+        Edit::Stroke(stroke) => {
+            if forward {
+                board.strokes.push(stroke.clone());
+            } else {
+                board.strokes.pop();
             }
-            save();
         }
+        Edit::Clear(removed) => {
+            if forward {
+                board.strokes.clear();
+            } else {
+                board.strokes = removed.clone();
+            }
+        }
+        Edit::Background { before, after } => {
+            board.background = if forward { *after } else { *before };
+        }
+    }
+}
+
+fn undo() {
+    let changed = {
+        let mut open = OPEN.write().unwrap();
+        let Some(open) = open.as_mut() else {
+            return;
+        };
+        let Some(edit) = open.undo.pop() else {
+            return;
+        };
+        apply_edit(&mut open.board, &edit, false);
+        open.redo.push(edit);
+        open.current = None;
+        open.dirty = true;
+        true
+    };
+    if changed {
+        save();
+    }
+}
+
+fn redo() {
+    let changed = {
+        let mut open = OPEN.write().unwrap();
+        let Some(open) = open.as_mut() else {
+            return;
+        };
+        let Some(edit) = open.redo.pop() else {
+            return;
+        };
+        apply_edit(&mut open.board, &edit, true);
+        if open.undo.len() >= HISTORY_LIMIT {
+            open.undo.remove(0);
+        }
+        open.undo.push(edit);
+        open.current = None;
+        open.dirty = true;
+        true
+    };
+    if changed {
+        save();
+    }
+}
+
+fn clear_board() {
+    let changed = {
+        let mut open = OPEN.write().unwrap();
+        let Some(open) = open.as_mut() else {
+            return;
+        };
+        if open.board.strokes.is_empty() {
+            false
+        } else {
+            let removed = std::mem::take(&mut open.board.strokes);
+            record(open, Edit::Clear(removed));
+            open.current = None;
+            open.dirty = true;
+            true
+        }
+    };
+    if changed {
+        save();
+    }
+}
+
+fn set_background(color: [u8; 3]) {
+    let changed = {
+        let mut open = OPEN.write().unwrap();
+        let Some(open) = open.as_mut() else {
+            return;
+        };
+        let before = open.board.background;
+        if before == color {
+            false
+        } else {
+            open.board.background = color;
+            record(
+                open,
+                Edit::Background {
+                    before,
+                    after: color,
+                },
+            );
+            open.dirty = true;
+            true
+        }
+    };
+    if changed {
+        save();
     }
 }
 
@@ -349,8 +502,9 @@ pub fn draw(d: &mut RaylibDrawHandle) {
         let active = match action {
             Action::Pen => tool == Tool::Pen,
             Action::Eraser => tool == Tool::Eraser,
-            Action::Clear => false,
+            Action::Clear | Action::Undo | Action::Redo => false,
             Action::Color(color) => tool == Tool::Pen && color == selected_color,
+            Action::Background(color) => board.background == color,
         };
         let pill = Rectangle::new(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32);
         match action {
@@ -360,6 +514,22 @@ pub fn draw(d: &mut RaylibDrawHandle) {
                     d.draw_rectangle_lines(r.0 - 2, r.1 - 2, r.2 + 4, r.3 + 4, ui::ACCENT);
                 } else {
                     d.draw_rectangle_lines(r.0, r.1, r.2, r.3, ui::BORDER_STRONG);
+                }
+            }
+            Action::Background(color) => {
+                // Background swatches are round so they never read as ink.
+                let cx = r.0 + r.2 / 2;
+                let cy = r.1 + r.3 / 2;
+                let radius = (r.2.min(r.3) as f32 / 2.0).max(2.0);
+                d.draw_circle(cx, cy, radius, color_of(color));
+                d.draw_circle_lines(
+                    cx,
+                    cy,
+                    radius,
+                    if active { ui::ACCENT } else { ui::BORDER_STRONG },
+                );
+                if active {
+                    d.draw_circle_lines(cx, cy, radius + 2.0, ui::ACCENT);
                 }
             }
             _ => {
@@ -378,7 +548,9 @@ pub fn draw(d: &mut RaylibDrawHandle) {
                     Action::Pen => "Pen",
                     Action::Eraser => "Eraser",
                     Action::Clear => "Clear",
-                    Action::Color(_) => "",
+                    Action::Undo => "Undo",
+                    Action::Redo => "Redo",
+                    Action::Color(_) | Action::Background(_) => "",
                 };
                 let tw = text::measure(d, label, font);
                 text::draw(
@@ -441,6 +613,20 @@ pub fn handle_input(rl: &mut RaylibHandle) {
 
     let ctrl = rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
         || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL);
+    let shift = rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
+        || rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT);
+    if ctrl && rl.is_key_pressed(KeyboardKey::KEY_Z) {
+        if shift {
+            redo();
+        } else {
+            undo();
+        }
+        return;
+    }
+    if ctrl && rl.is_key_pressed(KeyboardKey::KEY_Y) {
+        redo();
+        return;
+    }
     if ctrl && rl.is_key_pressed(KeyboardKey::KEY_S) {
         save();
         return;
@@ -514,6 +700,7 @@ pub fn handle_input(rl: &mut RaylibHandle) {
             let mut open = OPEN.write().unwrap();
             open.as_mut().and_then(|open| {
                 let stroke = open.current.take()?;
+                record(open, Edit::Stroke(stroke.clone()));
                 open.board.strokes.push(stroke);
                 open.dirty = true;
                 Some(())
@@ -623,4 +810,114 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn undo_and_redo_track_strokes() {
+        let _guard = LOCK.lock().unwrap();
+        let root = temp_root("undo");
+        let note = root.join("note.md");
+        std::fs::write(&note, "x").unwrap();
+
+        assert!(open(&note));
+        {
+            let mut open = OPEN.write().unwrap();
+            let open = open.as_mut().unwrap();
+            record(
+                open,
+                Edit::Stroke(Stroke {
+                    tool: Tool::Pen,
+                    color: DEFAULT_COLOR,
+                    width: DEFAULT_WIDTH,
+                    points: vec![[1.0, 2.0], [3.0, 4.0]],
+                }),
+            );
+            open.board.strokes.push(Stroke {
+                tool: Tool::Pen,
+                color: DEFAULT_COLOR,
+                width: DEFAULT_WIDTH,
+                points: vec![[1.0, 2.0], [3.0, 4.0]],
+            });
+            open.dirty = true;
+        }
+        assert_eq!(OPEN.read().unwrap().as_ref().unwrap().board.strokes.len(), 1);
+
+        undo();
+        assert_eq!(OPEN.read().unwrap().as_ref().unwrap().board.strokes.len(), 0);
+
+        redo();
+        assert_eq!(OPEN.read().unwrap().as_ref().unwrap().board.strokes.len(), 1);
+
+        close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_change_is_undoable() {
+        let _guard = LOCK.lock().unwrap();
+        let root = temp_root("bg");
+        let note = root.join("note.md");
+        std::fs::write(&note, "x").unwrap();
+
+        assert!(open(&note));
+        let original = OPEN.read().unwrap().as_ref().unwrap().board.background;
+        set_background([34, 36, 42]);
+        assert_eq!(
+            OPEN.read().unwrap().as_ref().unwrap().board.background,
+            [34, 36, 42]
+        );
+
+        undo();
+        assert_eq!(
+            OPEN.read().unwrap().as_ref().unwrap().board.background,
+            original
+        );
+
+        redo();
+        assert_eq!(
+            OPEN.read().unwrap().as_ref().unwrap().board.background,
+            [34, 36, 42]
+        );
+
+        close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_board_is_undoable() {
+        let _guard = LOCK.lock().unwrap();
+        let root = temp_root("clear");
+        let note = root.join("note.md");
+        std::fs::write(&note, "x").unwrap();
+
+        assert!(open(&note));
+        {
+            let mut open = OPEN.write().unwrap();
+            let open = open.as_mut().unwrap();
+            record(
+                open,
+                Edit::Stroke(Stroke {
+                    tool: Tool::Pen,
+                    color: DEFAULT_COLOR,
+                    width: DEFAULT_WIDTH,
+                    points: vec![[0.0, 0.0]],
+                }),
+            );
+            open.board.strokes.push(Stroke {
+                tool: Tool::Pen,
+                color: DEFAULT_COLOR,
+                width: DEFAULT_WIDTH,
+                points: vec![[0.0, 0.0]],
+            });
+            open.dirty = true;
+        }
+        clear_board();
+        assert!(OPEN.read().unwrap().as_ref().unwrap().board.strokes.is_empty());
+
+        undo();
+        assert_eq!(OPEN.read().unwrap().as_ref().unwrap().board.strokes.len(), 1);
+
+        close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
+
