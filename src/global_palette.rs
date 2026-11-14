@@ -38,6 +38,9 @@ pub struct NoteEntry {
     // that would only be reachable by descending into a nested graph is
     // recognisable at a glance.
     pub nested: bool,
+    // A referenced-but-missing note: it has a graph node (a ghost) but no
+    // file on disk yet. Shown so the user can open and materialise it.
+    pub ghost: bool,
 }
 
 pub struct PaletteState {
@@ -99,16 +102,47 @@ fn inside_subgraph(p: &Path) -> bool {
 }
 
 fn build_index(root: &Path) -> Vec<NoteEntry> {
-    let paths = crate::filesystem::scan_tree(root);
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for p in &paths {
-        *counts.entry(stem(p)).or_insert(0) += 1;
-    }
-    paths
+    // Ghosts are nodes whose file is not on disk. Copy the data out before
+    // dropping the NODES lock: the filesystem helpers below touch other
+    // globals.
+    let ghosts: Vec<(String, PathBuf)> = {
+        let nodes = crate::graph::processing::NODES.read().unwrap();
+        nodes
+            .iter()
+            .filter(|n| !n.path.is_file())
+            .map(|n| (n.name.clone(), n.path.clone()))
+            .collect()
+    };
+    build_index_with_ghosts(root, ghosts)
+}
+
+// The pure part of build_index: real files from `root` plus the given ghost
+// (referenced-but-missing) notes. Split out so tests can exercise ghost
+// merging without mutating the global NODES list.
+fn build_index_with_ghosts(root: &Path, ghosts: Vec<(String, PathBuf)>) -> Vec<NoteEntry> {
+    // (name, path, is_ghost): real files first, then referenced-but-missing
+    // graph nodes so Ctrl+K can find a [[link]] target that has no file yet.
+    let mut raw: Vec<(String, PathBuf, bool)> = crate::filesystem::scan_tree(root)
         .into_iter()
-        .map(|p| {
-            let name = stem(&p);
-            let rel_dir = p
+        .map(|p| (stem(&p), p, false))
+        .collect();
+
+    for (name, path) in ghosts {
+        // A note that was materialised after the last graph rebuild may still
+        // have both a real file and a stale ghost node; keep the real one.
+        if raw.iter().any(|(_, p, _)| *p == path) {
+            continue;
+        }
+        raw.push((name, path, true));
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (name, _, _) in &raw {
+        *counts.entry(name.clone()).or_insert(0) += 1;
+    }
+    raw.into_iter()
+        .map(|(name, path, ghost)| {
+            let rel_dir = path
                 .parent()
                 .and_then(|par| par.strip_prefix(root).ok())
                 .map(|r| r.to_string_lossy().to_string())
@@ -120,13 +154,14 @@ fn build_index(root: &Path) -> Vec<NoteEntry> {
             };
             let duplicated = counts.get(&name).copied().unwrap_or(0) > 1;
             let display = if duplicated { path_rel.clone() } else { name.clone() };
-            let nested = inside_subgraph(&p);
+            let nested = inside_subgraph(&path);
             NoteEntry {
                 name,
-                path: p,
+                path,
                 display,
                 path_rel,
                 nested,
+                ghost,
             }
         })
         .collect()
@@ -348,6 +383,17 @@ pub fn handle_input(rl: &mut RaylibHandle, editor_open: &mut bool) -> bool {
         let mut opened_editor = false;
         match action {
             Some(Action::Open(path, name)) => {
+                // A ghost is a referenced-but-missing note: it has a node and
+                // a target path but no file. Materialise an empty file at the
+                // ghost's own location (not the current folder) so the editor
+                // can open it; the next graph rebuild turns it into a normal
+                // note.
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        crate::filesystem::create_dir(parent);
+                    }
+                    crate::filesystem::create_file(&path, "");
+                }
                 if crate::editor::tabs::open(&path, &name).is_ok() {
                     // Also point the graph at the chosen note, so switching
                     // back to the graph view lands on it instead of wherever
@@ -523,7 +569,12 @@ pub fn draw(d: &mut RaylibDrawHandle) {
         }
         let idx = st.matches[off + (r - jrow)];
         let e = &st.index[idx];
-        let label = crate::journal::pretty_name(&e.display);
+        let mut label = crate::journal::pretty_name(&e.display);
+        // A ghost has no file yet; say so instead of letting the row look
+        // like an ordinary note that happens to fail to open.
+        if e.ghost {
+            label.push_str("  (ghost)");
+        }
         text::draw(
             d,
             &label,
@@ -564,6 +615,7 @@ mod tests {
                 display: n.to_string(),
                 path_rel: n.to_string(),
                 nested: false,
+                ghost: false,
             })
             .collect();
         let mut st = PaletteState {
@@ -701,5 +753,57 @@ mod tests {
         assert!(!plain.nested);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_includes_referenced_but_missing_notes() {
+        let root = std::env::temp_dir().join("rg_ghost_idx_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real.md"), "[[ghost]]").unwrap();
+
+        let ghost_path = root.join("ghost.md");
+        let index = build_index_with_ghosts(
+            &root,
+            vec![("ghost".to_string(), ghost_path.clone())],
+        );
+
+        let real = index.iter().find(|e| e.name == "real").unwrap();
+        assert!(!real.ghost);
+        let ghost = index.iter().find(|e| e.name == "ghost").unwrap();
+        assert!(ghost.ghost, "missing target is marked as a ghost");
+        assert_eq!(ghost.path, ghost_path);
+        assert!(!ghost.path.is_file(), "ghost has no file yet");
+
+        // A stale ghost whose file now exists is dropped in favour of the
+        // real file entry.
+        let index = build_index_with_ghosts(
+            &root,
+            vec![("real".to_string(), root.join("real.md"))],
+        );
+        assert_eq!(
+            index.iter().filter(|e| e.name == "real").count(),
+            1,
+            "no duplicate when the ghost was materialised"
+        );
+        assert!(!index.iter().find(|e| e.name == "real").unwrap().ghost);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_ghost_match_suppresses_create_row() {
+        let mut st = state("ghost", &[]);
+        st.index.push(NoteEntry {
+            name: "ghost".to_string(),
+            path: PathBuf::from("/ghost.md"),
+            display: "ghost".to_string(),
+            path_rel: "ghost".to_string(),
+            nested: false,
+            ghost: true,
+        });
+        recompute(&mut st);
+        assert_eq!(st.matches, vec![0], "the ghost is the exact match");
+        assert!(!st.show_create, "no `+ Create` row when a ghost exists");
     }
 }
