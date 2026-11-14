@@ -267,6 +267,22 @@ pub fn fit(path: &Path, max_w: i32, max_h: i32) -> Option<(i32, i32)> {
     ))
 }
 
+// (display_width, display_height) for a cached image rendered exactly
+// `width` px wide, preserving its aspect ratio. Used by `![[img.png|300]]`.
+pub fn fit_width(path: &Path, width: i32) -> Option<(i32, i32)> {
+    let cache = cache().read().unwrap();
+    let tex = match cache.get(path)? {
+        Slot::Ready(t) => t.as_ref()?,
+        Slot::Pending => return None,
+    };
+    let (tw, th) = (tex.width, tex.height);
+    if tw <= 0 || th <= 0 || width <= 0 {
+        return None;
+    }
+    let h = (width as f32 * th as f32 / tw as f32).round() as i32;
+    Some((width, h.max(1)))
+}
+
 // Draw a cached image scaled into the available box (rectangular, as stored).
 // Returns the drawn size.
 pub fn draw<D: RaylibDraw>(d: &mut D, path: &Path, x: i32, y: i32, max_w: i32, max_h: i32) -> Option<(i32, i32)> {

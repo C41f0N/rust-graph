@@ -1824,7 +1824,21 @@ fn ghost_position(target: &str, center: Vector2) -> Vector2 {
 // bare-stem match anywhere under the root (the Ctrl+K palette's scope). Image
 // and other non-note targets never resolve. Returns (path, note name).
 pub fn resolve_wikilink(target: &str) -> Option<(PathBuf, String)> {
-    let t = target.trim().trim_end_matches(".md");
+    // Accept a bare target as well as a whole link (`[[note#h|alias]]`,
+    // `![[pic.png]]`): strip brackets, then everything from `|` (alias) or
+    // `#` (heading/block), and finally the Markdown extension.
+    let mut t = target.trim();
+    if let Some(inner) = t.strip_prefix("![[") {
+        t = inner.strip_suffix("]]").unwrap_or(inner);
+    } else if let Some(inner) = t.strip_prefix("[[") {
+        t = inner.strip_suffix("]]").unwrap_or(inner);
+    }
+    let t = t
+        .split(['|', '#'])
+        .next()
+        .unwrap_or(t)
+        .trim()
+        .trim_end_matches(".md");
     if t.is_empty() || is_asset_name(t) {
         return None;
     }
@@ -3449,6 +3463,14 @@ mod tests {
 
         // .md spelling resolves identically.
         let (p, _) = resolve_wikilink("alpha.md").unwrap();
+        assert_eq!(p, dir.join("alpha.md"));
+
+        // Whole link spellings and anchors resolve to the same note.
+        let (p, _) = resolve_wikilink("[[alpha]]").unwrap();
+        assert_eq!(p, dir.join("alpha.md"));
+        let (p, _) = resolve_wikilink("[[alpha.md#Heading|Alias]]").unwrap();
+        assert_eq!(p, dir.join("alpha.md"));
+        let (p, _) = resolve_wikilink("![[alpha]]").unwrap();
         assert_eq!(p, dir.join("alpha.md"));
 
         // Path-like target under the project root, even though the node from

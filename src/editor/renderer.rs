@@ -73,16 +73,26 @@ fn line_layout(
     }
 
     if !editing_line && line.start == 0 {
-        if let Some(target) = markdown::image_link_target(line_text) {
+        if let Some((target, width)) = markdown::image_link_spec(line_text) {
             if let Some(path) = crate::editor::images::resolve_path(&target) {
                 if crate::editor::images::has_texture(&path) {
                     let content_x = editor_x + padding + line.indent;
                     let avail_w = (editor_x + padding + max_width - content_x).max(1);
-                    if let Some((w, h)) = crate::editor::images::fit(
-                        &path,
-                        avail_w,
-                        config::EDITOR_IMAGE_MAX_HEIGHT,
-                    ) {
+                    let sized = width
+                        .as_deref()
+                        .and_then(markdown::parse_image_width)
+                        .map(config::scaled_size)
+                        .and_then(|w| {
+                            crate::editor::images::fit_width(&path, w.min(avail_w))
+                        })
+                        .or_else(|| {
+                            crate::editor::images::fit(
+                                &path,
+                                avail_w,
+                                config::EDITOR_IMAGE_MAX_HEIGHT,
+                            )
+                        });
+                    if let Some((w, h)) = sized {
                         image = Some((path, w, h));
                         advance = h;
                     }
@@ -1643,6 +1653,7 @@ guide_runs.retain(|r| {
                                 w: seg_w,
                                 h: line_font_size,
                                 target: seg.target.clone().unwrap_or_default(),
+                                anchor: seg.anchor.clone(),
                             };
                             let m = s.get_mouse_position();
                             if m.x as i32 >= hit.x

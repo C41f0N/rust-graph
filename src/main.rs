@@ -240,6 +240,17 @@ fn main() {
                 deferred_open_ok = editor::tabs::open(&path, &name).is_ok();
             }
 
+            // A `[[note#heading]]` click carried an anchor: jump to it once the
+            // target note (or the current one for `[[#heading]]`) is active.
+            // A refused open drops the anchor instead of moving an unrelated
+            // document.
+            let pending_anchor = editor::PENDING_ANCHOR.write().unwrap().take();
+            if deferred_open_ok {
+                if let Some(anchor) = pending_anchor {
+                    editor::buffer::scroll_to_anchor(&anchor);
+                }
+            }
+
             // A deferred journal open that found no file asked to start a
             // fresh entry: the open above loaded it in nav mode, so drop
             // straight into edit mode for a brand-new date. A refused open

@@ -52,6 +52,75 @@ pub fn force_follow_caret() {
     *LAST_CURSOR.write().unwrap() = (i32::MIN, i32::MIN);
 }
 
+// Normalize a heading for anchor matching: lowercase, spaces/underscores to
+// hyphens, punctuation dropped. `## My Heading!` and `[[note#my-heading]]`
+// therefore meet in the middle.
+fn anchor_slug(s: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        } else if c.is_whitespace() || c == '-' || c == '_' {
+            pending_dash = true;
+        }
+    }
+    out
+}
+
+// Scroll the active note to a heading (`anchor` = "My Heading") or a block
+// reference (`anchor` = "^id", matching a trailing `^id` marker on a line).
+// Used after opening a `[[note#anchor]]` link. Returns false when nothing
+// matches, leaving the note where it was.
+pub fn scroll_to_anchor(anchor: &str) -> bool {
+    let anchor = anchor.trim().trim_start_matches('#');
+    if anchor.is_empty() {
+        return false;
+    }
+    let target_slug = anchor_slug(anchor);
+    let block = anchor.strip_prefix('^').map(str::trim);
+
+    let mut found = None;
+    {
+        let buffer = BUFFER.read().unwrap();
+        for (idx, line) in buffer.iter().enumerate() {
+            if let Some(id) = block {
+                if line.trim_end().to_lowercase().ends_with(&format!("^{}", id.to_lowercase())) {
+                    found = Some(idx);
+                    break;
+                }
+                continue;
+            }
+            let Some((_level, content)) = markdown::heading_after_markers(line) else {
+                continue;
+            };
+            let heading = line[content..].trim().trim_end_matches('#').trim();
+            if heading.eq_ignore_ascii_case(anchor)
+                || (!target_slug.is_empty() && anchor_slug(heading) == target_slug)
+            {
+                found = Some(idx);
+                break;
+            }
+        }
+    }
+
+    let Some(idx) = found else {
+        return false;
+    };
+    *CURSOR_Y.write().unwrap() = idx as i32;
+    *CURSOR_X.write().unwrap() = 0;
+    *ANCHOR_Y.write().unwrap() = idx as i32;
+    *ANCHOR_X.write().unwrap() = 0;
+    force_follow_caret();
+    true
+}
+
 pub fn selection_range(ax: i32, ay: i32, cx: i32, cy: i32) -> Option<(usize, usize, usize, usize)> {
     if ax == cx && ay == cy {
         return None;
@@ -328,27 +397,60 @@ pub fn generate_visual_lines(max_width: i32, d: &mut RaylibDrawHandle) {
 }
 
 // Char spans that must not be split across visual lines: a wikilink
-// `[[target]]` (including any spaces inside its target). Wrapping at a space
-// inside one would leave `[[My` on one line and `Note]]` on the next, which
-// the markdown pass then draws as unformatted plain text.
+// `[[target]]` / `![[embed]]` and a Markdown link `[text](url)` /
+// `![alt](url)`, including any spaces inside them. Wrapping at a space inside
+// one would leave `[[My` on one line and `Note]]` on the next, which the
+// markdown pass then draws as unformatted plain text.
 fn wikilink_spans(chars: &[char]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut i = 0;
-    while i + 1 < chars.len() {
-        if chars[i] == '[' && chars[i + 1] == '[' {
-            let mut j = i + 2;
-            while j + 1 < chars.len() {
-                if chars[j] == ']' && chars[j + 1] == ']' {
-                    spans.push((i, j + 2));
-                    i = j + 1;
-                    break;
+    while i < chars.len() {
+        // [[...]] and ![[...]] (the "!" belongs to the embed span).
+        let bracket = if chars[i] == '!' && chars.get(i + 1) == Some(&'[') {
+            Some(i + 1)
+        } else if chars[i] == '[' {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(open) = bracket {
+            if chars.get(open + 1) == Some(&'[') {
+                if let Some(close) = find_char_pair(chars, open + 2, ']', ']') {
+                    spans.push((i, close));
+                    i = close;
+                    continue;
                 }
-                j += 1;
+            } else if let Some(text_end) = find_char(chars, open + 1, ']') {
+                // [text](url) / ![alt](url)
+                if chars.get(text_end + 1) == Some(&'(') {
+                    if let Some(url_end) = find_char(chars, text_end + 2, ')') {
+                        spans.push((i, url_end + 1));
+                        i = url_end + 1;
+                        continue;
+                    }
+                }
             }
         }
         i += 1;
     }
     spans
+}
+
+// Position just past the first `a` `b` pair at or after `from`.
+fn find_char_pair(chars: &[char], from: usize, a: char, b: char) -> Option<usize> {
+    let mut j = from;
+    while j + 1 < chars.len() {
+        if chars[j] == a && chars[j + 1] == b {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+// Index of the first `c` at or after `from`.
+fn find_char(chars: &[char], from: usize, c: char) -> Option<usize> {
+    (from..chars.len()).find(|&j| chars[j] == c)
 }
 
 // Wrap one buffer line into visual lines. `measure` is injected so the
@@ -963,5 +1065,26 @@ mod tests {
         // Empty buffer and inverted ranges have nothing to load.
         assert_eq!(clamp_line_range(0, 0, 0), None);
         assert_eq!(clamp_line_range(5, 2, 10), None);
+    }
+
+    #[test]
+    fn link_spans_cover_every_link_form() {
+        let spans = |line: &str| {
+            let chars: Vec<char> = line.chars().collect();
+            wikilink_spans(&chars)
+        };
+        assert_eq!(spans("a [[note here]] b"), vec![(2, 15)]);
+        assert_eq!(spans("![[pic.png|300]]"), vec![(0, 16)]);
+        assert_eq!(spans("x [see the doc](path/to.md) y"), vec![(2, 27)]);
+        assert_eq!(spans("![alt](pic.png)"), vec![(0, 15)]);
+        assert!(spans("[[unclosed").is_empty());
+    }
+
+    #[test]
+    fn anchor_slugs_match_headings() {
+        assert_eq!(anchor_slug("My Heading!"), "my-heading");
+        assert_eq!(anchor_slug("my-heading"), "my-heading");
+        assert_eq!(anchor_slug("  Setup & Usage "), "setup-usage");
+        assert_eq!(anchor_slug(""), "");
     }
 }

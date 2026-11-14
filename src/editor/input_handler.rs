@@ -760,11 +760,12 @@ pub fn handle_input(rl: &mut RaylibHandle) {
                     }
                 }
 
-                // A click on a rendered [[wikilink]] opens the note it names.
-                // Only the target is recorded here (via OPEN_NOTE_REQUESTED):
-                // the input handler holds BUFFER's write lock for its whole
-                // run, so main opens the tab after it returns. This wins over
-                // caret placement on formatted lines and never starts a drag.
+                // A click on a rendered link opens what it names. External
+                // URLs go straight to the OS opener; note links record their
+                // target (and heading anchor) via OPEN_NOTE_REQUESTED. The
+                // input handler holds BUFFER's write lock for its whole run, so
+                // main opens the tab after it returns. This wins over caret
+                // placement on formatted lines and never starts a drag.
                 {
                     let hits = hit_test::LINK_HITS.lock().unwrap();
                     let clicked = hits.iter().find(|hit| {
@@ -775,12 +776,33 @@ pub fn handle_input(rl: &mut RaylibHandle) {
                     });
                     if let Some(hit) = clicked {
                         let target = hit.target.clone();
+                        let anchor = hit.anchor.clone();
                         drop(hits);
+                        if crate::editor::markdown::is_external_url(&target) {
+                            crate::editor::links::open_external(&target);
+                            hit_test::MOUSE_DRAGGING.store(false, std::sync::atomic::Ordering::Relaxed);
+                            hit_test::reset_click_state();
+                            return;
+                        }
+                        // [[#Heading]] points inside this note: no tab opens,
+                        // only the scroll request is queued for main.
+                        if target.trim().is_empty() {
+                            if anchor.as_deref().is_some_and(|a| !a.is_empty()) {
+                                *crate::editor::PENDING_ANCHOR.write().unwrap() = anchor;
+                                hit_test::MOUSE_DRAGGING.store(false, std::sync::atomic::Ordering::Relaxed);
+                                hit_test::reset_click_state();
+                                return;
+                            }
+                            return;
+                        }
                         if let Some((path, name)) =
                             crate::graph::processing::resolve_wikilink(&target)
                         {
                             *crate::editor::OPEN_NOTE_REQUESTED.write().unwrap() =
                                 Some((path, name));
+                            if anchor.as_deref().is_some_and(|a| !a.is_empty()) {
+                                *crate::editor::PENDING_ANCHOR.write().unwrap() = anchor;
+                            }
                             hit_test::MOUSE_DRAGGING.store(false, std::sync::atomic::Ordering::Relaxed);
                             hit_test::reset_click_state();
                             return;

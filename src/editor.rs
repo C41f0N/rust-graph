@@ -28,6 +28,11 @@ pub static G_TO_GRAPH_LATCH: AtomicBool = AtomicBool::new(false);
 // (same deferred-consumer pattern as CLOSE_REQUESTED).
 pub static OPEN_NOTE_REQUESTED: RwLock<Option<(PathBuf, String)>> = RwLock::new(None);
 
+// Heading/block anchor from the link that requested the open (`[[note#H]]`).
+// Main consumes it right after the target tab is active and scrolls there.
+// Empty means "open at the top / keep the current scroll".
+pub static PENDING_ANCHOR: RwLock<Option<String>> = RwLock::new(None);
+
 // Fullscreen editor: the panel covers the whole window and its background is
 // solid. Toggled by the heading-bar button (or the `q` key in navigation
 // mode); read by main to size the panel and by the renderer to pick the
@@ -137,6 +142,7 @@ pub mod history;
 pub mod hit_test;
 pub mod images;
 pub mod input_handler;
+pub mod links;
 pub mod markdown;
 pub mod renderer;
 pub mod tabs;

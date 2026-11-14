@@ -52,6 +52,61 @@ pub fn match_names(names: &[String], filter: &str) -> Vec<String> {
         .collect()
 }
 
+// Visible titles of every ATX heading in `lines`, in document order.
+fn heading_titles(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let (_level, content) = crate::editor::markdown::heading_after_markers(line)?;
+            let title = line.get(content..)?.trim().trim_end_matches('#').trim();
+            (!title.is_empty()).then(|| title.to_string())
+        })
+        .collect()
+}
+
+// Complete what follows `[[`. Without a `#` the candidates are note names, as
+// before. After a `#` they are that note's headings: `[[alpha#` lists alpha's
+// headings and `[[#` lists the current note's own.
+fn matches(buffer: &[String], filter: &str) -> Vec<String> {
+    let Some((note, heading)) = filter.split_once('#') else {
+        let nodes = crate::graph::processing::NODES.read().unwrap();
+        // The note filtered out of matches is the one being edited. With tabs
+        // that is the active document; fall back to the editor's transient
+        // node handle when no tab is open.
+        let current = crate::editor::tabs::active_name().or_else(|| {
+            let editing = crate::graph::processing::EDITING_NODE.read().unwrap();
+            (*editing)
+                .and_then(|i| nodes.get(i))
+                .map(|n| n.name.clone())
+        });
+        let names = nodes
+            .iter()
+            .filter(|n| Some(n.name.clone()) != current)
+            .map(|n| n.name.clone())
+            .collect::<Vec<String>>();
+        return match_names(&names, filter);
+    };
+
+    let note = note.trim();
+    let lines: Vec<String> = if note.is_empty() {
+        // Same-note link: use the live buffer so unsaved headings appear.
+        buffer.to_vec()
+    } else {
+        crate::graph::processing::resolve_wikilink(note)
+            .map(|(path, _)| {
+                crate::filesystem::read_file(&path)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match_names(&heading_titles(&lines), heading)
+        .into_iter()
+        .map(|h| format!("{}#{}", note, h))
+        .collect()
+}
+
 pub fn refresh(buffer: &[String], cursor_y: usize, cursor_x: usize) {
     let filter = if cursor_y < buffer.len() {
         detect(&buffer[cursor_y], cursor_x)
@@ -78,24 +133,7 @@ pub fn refresh(buffer: &[String], cursor_y: usize, cursor_x: usize) {
 
     if let Some(f) = filter {
         state.filter = f;
-        state.matches = {
-            let nodes = crate::graph::processing::NODES.read().unwrap();
-            // The note filtered out of matches is the one being edited. With
-            // tabs that is the active document; fall back to the editor's
-            // transient node handle when no tab is open.
-            let current = crate::editor::tabs::active_name().or_else(|| {
-                let editing = crate::graph::processing::EDITING_NODE.read().unwrap();
-                (*editing)
-                    .and_then(|i| nodes.get(i))
-                    .map(|n| n.name.clone())
-            });
-            let names = nodes
-                .iter()
-                .filter(|n| Some(n.name.clone()) != current)
-                .map(|n| n.name.clone())
-                .collect::<Vec<String>>();
-            match_names(&names, &state.filter)
-        };
+        state.matches = matches(buffer, &state.filter);
         state.active = !state.matches.is_empty();
     }
 }
@@ -161,6 +199,28 @@ mod tests {
             "alice".to_string(),
         ];
         assert_eq!(match_names(&names, "al"), vec!["Alpha", "alice"]);
+    }
+
+    #[test]
+    fn heading_titles_come_from_atx_headings() {
+        let lines = vec![
+            "# Top".to_string(),
+            "text".to_string(),
+            "- ## Nested".to_string(),
+            "   ### Third ###".to_string(),
+            "not #heading".to_string(),
+        ];
+        assert_eq!(heading_titles(&lines), vec!["Top", "Nested", "Third"]);
+    }
+
+    #[test]
+    fn same_note_heading_filter_splits_at_hash() {
+        // `matches` with an empty note part reads the live buffer.
+        let buffer = vec!["# Intro".to_string(), "## Setup".to_string()];
+        assert_eq!(
+            matches(&buffer, "#Set"),
+            vec!["#Setup".to_string()]
+        );
     }
 
     #[test]

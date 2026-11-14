@@ -11,10 +11,223 @@ pub enum SegmentStyle {
 pub struct Segment {
     pub text: String,
     pub style: SegmentStyle,
-    // For Link segments: the raw target (e.g. "alpha" from [[alpha]] or
-    // "target" from [text]([[target]])). Empty for non-link segments.
+    // For Link segments: the raw target without heading/alias (e.g. "alpha"
+    // from [[alpha#Heading|see Alpha]]). Empty for non-link segments.
     pub target: Option<String>,
+    // For Link segments: the `#heading` / `#^block` part, if any.
+    pub anchor: Option<String>,
 }
+
+// A parsed wikilink or Markdown link. `target` is the note stem / relative
+// path / URL (without the heading), `anchor` is the part after `#`, and
+// `alias` is the display override from `|alias`. Embeds keep a numeric width
+// (`![[img.png|300]]`) separately from a text alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WikiLink {
+    pub target: String,
+    pub anchor: Option<String>,
+    pub alias: Option<String>,
+    pub embed: bool,
+    pub width: Option<String>,
+}
+
+impl WikiLink {
+    // What the reader sees. Aliases win; otherwise the note name loses its
+    // ".md" suffix and keeps the heading after a `#` so two links to the same
+    // note read differently.
+    pub fn display(&self) -> String {
+        if let Some(alias) = self.alias.as_deref() {
+            if !alias.is_empty() {
+                return alias.to_string();
+            }
+        }
+        let target = self.target.trim_end_matches(".md");
+        match self.anchor.as_deref() {
+            Some(anchor) if !anchor.is_empty() => {
+                if target.is_empty() {
+                    format!("#{}", anchor)
+                } else {
+                    format!("{}#{}", target, anchor)
+                }
+            }
+            _ => target.to_string(),
+        }
+    }
+
+}
+
+pub fn is_external_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.contains("://")
+}
+
+// The pixel width from an image width spec: "300" / "300x200" -> 300.
+pub fn parse_image_width(spec: &str) -> Option<i32> {
+    spec.split(['x', 'X'])
+        .next()
+        .and_then(|w| w.trim().parse::<i32>().ok())
+        .filter(|w| *w > 0)
+}
+
+// `|300` / `|300x200` is an image width, not a text alias.
+fn is_width_spec(s: &str) -> bool {
+    let mut parts = s.split(['x', 'X']);
+    let digits = |v: Option<&str>| {
+        v.is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+    };
+    match (parts.next(), parts.next(), parts.next()) {
+        (a, None, _) => digits(a),
+        (a, b, None) => digits(a) && digits(b),
+        _ => false,
+    }
+}
+
+// Parse the text between `[[` and `]]` (or `![[` and `]]`).
+pub fn parse_wikilink_inner(inner: &str, embed: bool) -> Option<WikiLink> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return None;
+    }
+
+    let (body, pipe) = match inner.split_once('|') {
+        Some((body, rest)) => (body.trim(), Some(rest.trim())),
+        None => (inner, None),
+    };
+    let (target, anchor) = match body.split_once('#') {
+        Some((target, anchor)) => (target.trim(), Some(anchor.trim().to_string())),
+        None => (body.trim(), None),
+    };
+    // `[[#Heading]]` is a same-note link; a completely empty payload is not.
+    if target.is_empty() && anchor.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+
+    let (alias, width) = if embed {
+        match pipe {
+            Some(p) if is_width_spec(p) => (None, Some(p.to_string())),
+            Some(p) if !p.is_empty() => (Some(p.to_string()), None),
+            _ => (None, None),
+        }
+    } else {
+        (pipe.filter(|p| !p.is_empty()).map(str::to_string), None)
+    };
+
+    Some(WikiLink {
+        target: target.to_string(),
+        anchor: anchor.filter(|a| !a.is_empty()),
+        alias,
+        embed,
+        width,
+    })
+}
+
+// Parse `[[...]]` or `![[...]]` starting at byte `i`. Returns the link and
+// the byte index just past the closing `]]`.
+fn parse_bracket_link(line: &str, i: usize) -> Option<(WikiLink, usize)> {
+    let bytes = line.as_bytes();
+    let (embed, open) = if bytes.get(i) == Some(&b'!')
+        && bytes.get(i + 1) == Some(&b'[')
+        && bytes.get(i + 2) == Some(&b'[')
+    {
+        (true, i + 3)
+    } else if bytes.get(i) == Some(&b'[') && bytes.get(i + 1) == Some(&b'[') {
+        (false, i + 2)
+    } else {
+        return None;
+    };
+
+    let end = find_closer_bytes(bytes, open, b']', b']')?;
+    let inner = &line[open..end - 2];
+    let link = parse_wikilink_inner(inner, embed)?;
+    Some((link, end))
+}
+
+// Parse `[text](url)` or `[text]([[target]])` at byte `i`.
+fn parse_markdown_link(line: &str, i: usize) -> Option<(WikiLink, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let text_end = find_closer_single(bytes, i + 1, b']')?;
+    if bytes.get(text_end + 1) != Some(&b'(') {
+        return None;
+    }
+    let url_end = find_closer_single(bytes, text_end + 2, b')')?;
+    let text = &line[i + 1..text_end];
+    let url = line[text_end + 2..url_end].trim();
+    if url.is_empty() {
+        return None;
+    }
+
+    // Keep the old `[text]([[target]])` spelling working, with the link text
+    // as the display alias.
+    if let Some(inner) = url.strip_prefix("[[").and_then(|u| u.strip_suffix("]]")) {
+        let mut link = parse_wikilink_inner(inner, false)?;
+        if !text.is_empty() {
+            link.alias = Some(text.to_string());
+        }
+        return Some((link, url_end + 1));
+    }
+
+    let (target, anchor) = if is_external_url(url) {
+        (url.to_string(), None)
+    } else {
+        match url.split_once('#') {
+            Some((target, anchor)) => (target.trim().to_string(), Some(anchor.trim().to_string())),
+            None => (url.to_string(), None),
+        }
+    };
+    Some((
+        WikiLink {
+            target,
+            anchor: anchor.filter(|a| !a.is_empty()),
+            alias: (!text.is_empty()).then(|| text.to_string()),
+            embed: false,
+            width: None,
+        },
+        url_end + 1,
+    ))
+}
+
+// Parse `![alt](url)` at byte `i`.
+fn parse_markdown_image(line: &str, i: usize) -> Option<(WikiLink, usize)> {
+    if line.as_bytes().get(i) != Some(&b'!') {
+        return None;
+    }
+    let (mut link, end) = parse_markdown_link(line, i + 1)?;
+    link.embed = true;
+    Some((link, end))
+}
+
+fn link_segment(link: &WikiLink) -> Segment {
+    Segment {
+        text: link.display(),
+        style: SegmentStyle::Link,
+        target: Some(link.target.clone()),
+        anchor: link.anchor.clone(),
+    }
+}
+
+// Parse any supported link form starting at byte `i`: `[[...]]`, `![[...]]`,
+// `[text](url)`, `[text]([[target]])`, `![alt](url)`. Returns the link and the
+// byte index just past it. Used by the tokenizer and by rename propagation.
+pub fn parse_link_at(line: &str, i: usize) -> Option<(WikiLink, usize)> {
+    parse_bracket_link(line, i)
+        .or_else(|| parse_markdown_image(line, i))
+        .or_else(|| parse_markdown_link(line, i))
+}
+
+// Split a link payload into its target (extension included) and the rest
+// (`#anchor`, `|alias` / `|width`). Whitespace around the target is dropped.
+pub fn link_target_parts(inner: &str) -> (&str, &str) {
+    let inner = inner.trim();
+    let cut = inner.find(['#', '|']).unwrap_or(inner.len());
+    (inner[..cut].trim(), &inner[cut..])
+}
+
 
 // Visual width of a tab, in columns (one space's width each). Every `\t` is
 // displayed as this many spaces — for drawing, measuring, wrapping, indentation
@@ -33,11 +246,16 @@ pub fn expand_tabs(s: &str) -> String {
     }
 }
 
-// Split a line into styled segments. Markers: [[wikilink]] (Link) and
-// `inline code` (Code) keep their markers; emphasis (*bold*, **bold**,
-// __bold__, _italic_) drops its markers into Bold/Italic segments so the
-// content can be drawn with whichever font is available. Unclosed markers
+// Split a line into styled segments. Markers: [[wikilink]] and `inline code`
+// (Link/Code) keep their markers where they belong; emphasis (*bold*,
+// **bold**, __bold__, _italic_) drops its markers into Bold/Italic segments so
+// the content can be drawn with whichever font is available. Unclosed markers
 // stay plain. Nested markers inside a link or code span are not parsed.
+//
+// Links accept every form: [[target]], [[target|alias]], [[target#heading]],
+// [[target#heading|alias]], ![[image|300]], [text](target.md#heading),
+// [text](https://...), and the older [text]([[target]]). The display text is
+// the alias when present, otherwise the target plus "#heading".
 pub fn line_segments(line: &str) -> Vec<Segment> {
     let bytes = line.as_bytes();
     let mut segments = Vec::new();
@@ -45,76 +263,49 @@ pub fn line_segments(line: &str) -> Vec<Segment> {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            if let Some(le) = find_closer_bytes(bytes, i + 2, b']', b']') {
+        // [[...]] and ![[...]]
+        if let Some((link, end)) = parse_bracket_link(line, i) {
+            flush_plain(&mut segments, line, plain_start, i);
+            segments.push(link_segment(&link));
+            plain_start = end;
+            i = end;
+            continue;
+        }
+
+        // ![alt](url)
+        if let Some((link, end)) = parse_markdown_image(line, i) {
+            flush_plain(&mut segments, line, plain_start, i);
+            segments.push(link_segment(&link));
+            plain_start = end;
+            i = end;
+            continue;
+        }
+
+        // [text](url) and [text]([[target]])
+        if let Some((link, end)) = parse_markdown_link(line, i) {
+            flush_plain(&mut segments, line, plain_start, i);
+            segments.push(link_segment(&link));
+            plain_start = end;
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            if let Some(ce) = find_closer_single(bytes, i + 1, b'`') {
                 flush_plain(&mut segments, line, plain_start, i);
-                let inner = &line[i + 2..le - 2];
-                let target = inner.trim_end_matches(".md").to_string();
                 segments.push(Segment {
-                    text: display_link(&line[i..le]),
-                    style: SegmentStyle::Link,
-                    target: Some(target),
+                    text: line[i..=ce].to_string(),
+                    style: SegmentStyle::Code,
+                    target: None,
+                    anchor: None,
                 });
-                plain_start = le;
-                i = le;
+                plain_start = ce + 1;
+                i = ce + 1;
                 continue;
             }
             i += 1;
             continue;
         }
-
-        // Markdown-style link with wikilink target: [text]([[target]])
-        if bytes[i] == b'[' {
-            // Find the closing ] of the link text
-            if let Some(text_end) = find_closer_single(bytes, i + 1, b']') {
-                // Check for ]([[ pattern (after link text ] comes ( then [[)
-                if text_end + 3 < bytes.len()
-                    && bytes[text_end + 1] == b'('
-                    && bytes[text_end + 2] == b'['
-                    && bytes[text_end + 3] == b'['
-                {
-                    // Find the closing ]]) of the wikilink target
-                    // find_closer_bytes returns position AFTER the pair (j+2)
-                    if let Some(target_end) = find_closer_bytes(bytes, text_end + 4, b']', b']') {
-                        // target_end is position after the closing ]], so the ) is at target_end
-                        if target_end < bytes.len() && bytes[target_end] == b')' {
-                            flush_plain(&mut segments, line, plain_start, i);
-                            let link_text = &line[i + 1..text_end];
-                            // target_inner: from after (( up to before first ] of closing ]]
-                            // target_end is after the pair, so first ] is at target_end - 2
-                            let target_inner = &line[text_end + 4..target_end - 2];
-                            let target = target_inner.trim_end_matches(".md").to_string();
-                            segments.push(Segment {
-                                text: link_text.to_string(),
-                                style: SegmentStyle::Link,
-                                target: Some(target),
-                            });
-                            plain_start = target_end + 1; // skip ])
-                            i = target_end + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-if bytes[i] == b'`' {
-        if let Some(ce) = find_closer_single(bytes, i + 1, b'`') {
-            flush_plain(&mut segments, line, plain_start, i);
-            segments.push(Segment {
-                text: line[i..=ce].to_string(),
-                style: SegmentStyle::Code,
-                target: None,
-            });
-            plain_start = ce + 1;
-            i = ce + 1;
-            continue;
-        }
-        i += 1;
-        continue;
-    }
 
         let marker = emphasis_marker(bytes, i);
         if let Some((m_len, style)) = marker {
@@ -125,6 +316,7 @@ if bytes[i] == b'`' {
                     text: inner,
                     style,
                     target: None,
+                    anchor: None,
                 });
                 let end = j + m_len;
                 plain_start = end;
@@ -159,6 +351,7 @@ pub fn raw_segments(line: &str) -> Vec<Segment> {
         text: line.to_string(),
         style: SegmentStyle::Plain,
         target: None,
+        anchor: None,
     }]
 }
 
@@ -197,19 +390,22 @@ fn flush_plain(segments: &mut Vec<Segment>, line: &str, start: usize, end: usize
             text: line[start..end].to_string(),
             style: SegmentStyle::Plain,
             target: None,
+            anchor: None,
         });
     }
 }
 
-// The display form of a wikilink: the ".md" extension is hidden, and
-// the brackets are not drawn, so [[alpha.md]] draws as alpha.
+// The display form of a wikilink: the ".md" extension is hidden and aliases /
+// headings are honored, so [[alpha.md|A]] draws as A and [[alpha#H]] as
+// alpha#H. Non-link text is returned unchanged.
+#[cfg(test)]
 fn display_link(text: &str) -> String {
     if text.len() >= 4 && text.starts_with("[[") && text.ends_with("]]") {
-        let inner = &text[2..text.len() - 2];
-        inner.trim_end_matches(".md").to_string()
-    } else {
-        text.to_string()
+        if let Some(link) = parse_wikilink_inner(&text[2..text.len() - 2], false) {
+            return link.display();
+        }
     }
+    text.to_string()
 }
 
 // Find the position just past a closing pair of `a`..`b`, starting at `from`.
@@ -653,11 +849,12 @@ pub fn blockquote_marker_expanded(line: &str) -> Option<String> {
     Some(expand_tabs(&line[..skip]))
 }
 
-// If `line` consists of exactly one image wikilink (optionally with leading
-// list/quotation markers, e.g. `- [[assets/pic.png]]`), return the link
-// target (e.g. "assets/pic.png"). Embedded links ("see [[pic.png]] here")
+// If `line` consists of exactly one image link (optionally with leading
+// list/quotation markers, e.g. `- ![[assets/pic.png|300]]`), return its target
+// and optional width spec. Accepted spellings: `![[img.png]]`,
+// `[[img.png]]`, and `![alt](img.png)`. Embedded links ("see [[pic.png]]")
 // are not images.
-pub fn image_link_target(line: &str) -> Option<String> {
+pub fn image_link_spec(line: &str) -> Option<(String, Option<String>)> {
     let mut s = line.trim_start();
     // Consume blockquote rail(s): ">" optionally followed by a space.
     while let Some(rest) = s.strip_prefix('>') {
@@ -667,14 +864,17 @@ pub fn image_link_target(line: &str) -> Option<String> {
     if let Some(skip) = list_info(s) {
         s = s[skip..].trim_start();
     }
-    if !(s.starts_with("[[") && s.ends_with("]]") && s.len() >= 5) {
+    let (link, end) = parse_bracket_link(s, 0).or_else(|| parse_markdown_image(s, 0))?;
+    if end != s.len() || !crate::editor::images::is_image_target(&link.target) {
         return None;
     }
-    let inner = s[2..s.len() - 2].trim();
-    if inner.is_empty() || !crate::editor::images::is_image_target(inner) {
-        return None;
-    }
-    Some(inner.to_string())
+    Some((link.target, link.width))
+}
+
+// Target of a whole-line image link, if any. Width specs are ignored here;
+// callers that size the image use image_link_spec.
+pub fn image_link_target(line: &str) -> Option<String> {
+    image_link_spec(line).map(|(target, _)| target)
 }
 
 #[cfg(test)]
@@ -727,7 +927,7 @@ mod tests {
             ]
         );
         assert_eq!(segs[1].text, "show text");
-        assert_eq!(segs[1].target.as_deref(), Some("alpha"));
+        assert_eq!(segs[1].target.as_deref(), Some("alpha.md"));
     }
 
     #[test]
@@ -1013,5 +1213,94 @@ mod tests {
         assert_eq!(image_link_target("[[cat.png]] extra"), None);
         assert_eq!(image_link_target("plain text"), None);
         assert_eq!(image_link_target(""), None);
+    }
+
+    #[test]
+    fn parses_every_wikilink_variant() {
+        let plain = parse_wikilink_inner("alpha", false).unwrap();
+        assert_eq!((plain.target.as_str(), plain.anchor, plain.alias), ("alpha", None, None));
+
+        let aliased = parse_wikilink_inner("alpha|See Alpha", false).unwrap();
+        assert_eq!(aliased.display(), "See Alpha");
+        assert_eq!(aliased.target, "alpha");
+
+        let heading = parse_wikilink_inner("alpha.md#My Heading", false).unwrap();
+        assert_eq!(heading.target, "alpha.md");
+        assert_eq!(heading.anchor.as_deref(), Some("My Heading"));
+        assert_eq!(heading.display(), "alpha#My Heading");
+
+        let both = parse_wikilink_inner("alpha#H|Alias", false).unwrap();
+        assert_eq!(both.display(), "Alias");
+        assert_eq!(both.anchor.as_deref(), Some("H"));
+
+        let block = parse_wikilink_inner("alpha#^blk", false).unwrap();
+        assert_eq!(block.anchor.as_deref(), Some("^blk"));
+
+        let same_note = parse_wikilink_inner("#Only Heading", false).unwrap();
+        assert_eq!(same_note.target, "");
+        assert_eq!(same_note.display(), "#Only Heading");
+
+        assert!(parse_wikilink_inner("", false).is_none());
+        assert!(parse_wikilink_inner("#", false).is_none());
+    }
+
+    #[test]
+    fn embed_width_is_not_an_alias() {
+        let img = parse_wikilink_inner("assets/pic.png|300", true).unwrap();
+        assert!(img.embed);
+        assert_eq!(img.width.as_deref(), Some("300"));
+        assert_eq!(img.alias, None);
+
+        let both = parse_wikilink_inner("assets/pic.png|300x200", true).unwrap();
+        assert_eq!(both.width.as_deref(), Some("300x200"));
+        assert_eq!(parse_image_width("300x200"), Some(300));
+
+        let captioned = parse_wikilink_inner("assets/pic.png|caption", true).unwrap();
+        assert_eq!(captioned.alias.as_deref(), Some("caption"));
+        assert_eq!(captioned.width, None);
+    }
+
+    #[test]
+    fn alias_and_heading_render_as_link_text() {
+        let segs = line_segments("see [[alpha|See Alpha]] and [[beta#Part]]");
+        assert_eq!(segs[1].text, "See Alpha");
+        assert_eq!(segs[1].target.as_deref(), Some("alpha"));
+        assert_eq!(segs[3].text, "beta#Part");
+        assert_eq!(segs[3].target.as_deref(), Some("beta"));
+        assert_eq!(segs[3].anchor.as_deref(), Some("Part"));
+    }
+
+    #[test]
+    fn embeds_and_markdown_links_render() {
+        let embed = line_segments("![[pic.png|200]]");
+        assert_eq!(embed[0].text, "pic.png");
+        assert_eq!(embed[0].target.as_deref(), Some("pic.png"));
+
+        let md = line_segments("[docs](notes/guide.md#Setup)");
+        assert_eq!(md[0].text, "docs");
+        assert_eq!(md[0].target.as_deref(), Some("notes/guide.md"));
+        assert_eq!(md[0].anchor.as_deref(), Some("Setup"));
+
+        let url = line_segments("[site](https://example.com/a#b)");
+        assert_eq!(url[0].text, "site");
+        assert_eq!(url[0].target.as_deref(), Some("https://example.com/a#b"));
+        assert_eq!(url[0].anchor, None);
+
+        let image = line_segments("![alt](pic.png)");
+        assert_eq!(image[0].text, "alt");
+        assert_eq!(image[0].target.as_deref(), Some("pic.png"));
+    }
+
+    #[test]
+    fn markdown_image_lines_are_images() {
+        assert_eq!(image_link_target("![alt](pic.png)"), Some("pic.png".into()));
+        assert_eq!(
+            image_link_spec("![[pic.png|300]]"),
+            Some(("pic.png".to_string(), Some("300".to_string())))
+        );
+        assert_eq!(
+            image_link_spec("- ![alt](pic.png)"),
+            Some(("pic.png".to_string(), None))
+        );
     }
 }

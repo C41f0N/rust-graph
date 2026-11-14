@@ -29,10 +29,15 @@ fn delimiter(line: &str) -> bool {
 
 fn unwrap_link(value: &str) -> String {
     let value = value.trim();
-    if let Some(inner) = value.strip_prefix("[[") {
-        if let Some(inner) = inner.strip_suffix("]]") {
-            return inner.trim().to_string();
-        }
+    let inner = value
+        .strip_prefix("![[")
+        .or_else(|| value.strip_prefix("[["))
+        .and_then(|inner| inner.strip_suffix("]]"));
+    if let Some(inner) = inner {
+        // A header points at a file, so only the target matters: drop an
+        // alias (`|A`) and a heading/block anchor (`#H`).
+        let (target, _) = crate::editor::markdown::link_target_parts(inner);
+        return target.to_string();
     }
     value.to_string()
 }
@@ -194,6 +199,13 @@ mod tests {
             fm.fields,
             vec![("header".to_string(), "[[assets/banner.png]]".to_string())]
         );
+    }
+
+    #[test]
+    fn header_link_drops_alias_and_anchor() {
+        assert_eq!(unwrap_link("[[pic.png|Wide]]"), "pic.png");
+        assert_eq!(unwrap_link("[[pic.png#Part]]"), "pic.png");
+        assert_eq!(unwrap_link("![[pic.png]]"), "pic.png");
     }
 
     #[test]

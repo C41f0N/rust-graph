@@ -52,6 +52,9 @@ pub struct LinkHit {
     pub w: i32,
     pub h: i32,
     pub target: String,
+    // The `#heading` / `#^block` part, if the link has one. The editor
+    // scrolls to it after the target note opens.
+    pub anchor: Option<String>,
 }
 
 pub static LINK_HITS: std::sync::Mutex<Vec<LinkHit>> = std::sync::Mutex::new(Vec::new());

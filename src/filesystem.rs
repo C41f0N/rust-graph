@@ -272,73 +272,85 @@ pub fn remove_empty_tree(dir: &Path) -> bool {
     remove_empty_dir(dir)
 }
 
-// Rewrite every [[wikilink]] whose (trimmed) target is old_stem -- with or
-// without a ".md" extension -- to new_stem. Other links and unclosed
-// brackets pass through unchanged.
+// Rebuild one parsed link with its target swapped for `new_stem`, preserving
+// the alias, heading anchor, embed marker, width and surrounding Markdown.
+fn retarget_link(raw: &str, new_stem: &str) -> String {
+    use crate::editor::markdown::link_target_parts;
+
+    // Markdown form: [text](url) or ![alt](url).
+    if let Some(mid) = raw.find("](") {
+        if raw.ends_with(')') {
+            let url = &raw[mid + 2..raw.len() - 1];
+            if let Some(inner) = url.strip_prefix("[[") {
+                let inner = inner.strip_suffix("]]").unwrap_or(inner);
+                let (_base, suffix) = link_target_parts(inner);
+                return format!("{}([[{}{}]])", &raw[..=mid], new_stem, suffix);
+            }
+            let (_base, suffix) = link_target_parts(url);
+            return format!("{}({}{})", &raw[..=mid], new_stem, suffix);
+        }
+    }
+
+    // Wikilink / embed form: [[...]] or ![[...]].
+    let open_len = if raw.starts_with("![[") { 3 } else { 2 };
+    let inner = raw
+        .get(open_len..raw.len().saturating_sub(2))
+        .unwrap_or_default();
+    let (_base, suffix) = link_target_parts(inner);
+    format!(
+        "{}{}{}]]",
+        &raw[..open_len.min(raw.len())],
+        new_stem,
+        suffix
+    )
+}
+
+// Rewrite every link whose target is old_stem -- with or without a ".md"
+// extension -- to new_stem, keeping aliases, heading anchors, embed markers
+// and Markdown link text intact. `[[alpha|see]]` becomes `[[beta|see]]`,
+// `![[alpha.png|300]]` is untouched, and `[go](alpha.md#h)` becomes
+// `[go](beta#h)`. Other links and unclosed brackets pass through unchanged.
 pub fn replace_links(content: &str, old_stem: &str, new_stem: &str) -> String {
-    let old_md = format!("{}.md", old_stem);
     let mut out = String::with_capacity(content.len());
-    let bytes = content.as_bytes();
     let mut i = 0;
 
-    while i < bytes.len() {
-        // A lone "[" or unpaired bracket: copy the byte through unaltered.
-        if !(i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[') {
-            let ch = content[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+    while i < content.len() {
+        if let Some((link, end)) = crate::editor::markdown::parse_link_at(content, i) {
+            let base = link.target.trim().trim_end_matches(".md");
+            if !link.target.is_empty() && base == old_stem {
+                out.push_str(&retarget_link(&content[i..end], new_stem));
+            } else {
+                out.push_str(&content[i..end]);
+            }
+            i = end;
             continue;
         }
-
-        // Find the closing "]]".
-        let mut j = i + 2;
-        while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') {
-            j += 1;
-        }
-        let closed = j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b']';
-        if !closed {
-            let ch = content[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        let inner = content[i + 2..j].trim();
-        if inner == old_stem || inner == old_md.as_str() {
-            out.push_str("[[");
-            out.push_str(new_stem);
-            out.push_str("]]");
-        } else {
-            out.push_str(&content[i..j + 2]);
-        }
-        i = j + 2;
+        let ch = content[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     out
 }
 
+// Every link target in `content` (wikilinks, embeds and Markdown links) with
+// the alias and heading anchor stripped, as written: the form the graph edge
+// builder and image preloader want (`[[alpha.md|A]]` -> "alpha.md"). External
+// URLs and empty same-note links are omitted.
 pub fn parse_links(content: &str) -> Vec<String> {
     let mut links = Vec::new();
-    let bytes = content.as_bytes();
     let mut i = 0;
 
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            // Find the closing "]"
-            let mut j = i + 2;
-            while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') {
-                j += 1;
+    while i < content.len() {
+        if let Some((link, end)) = crate::editor::markdown::parse_link_at(content, i) {
+            if !link.target.is_empty() && !crate::editor::markdown::is_external_url(&link.target) {
+                links.push(link.target.clone());
             }
-            if j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b']' {
-                let inner: String = content[i + 2..j].trim().to_string();
-                if !inner.is_empty() {
-                    links.push(inner);
-                }
-                i = j + 2;
-                continue;
-            }
+            i = end;
+            continue;
         }
-        i += 1;
+        let ch = content[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
 
     links
@@ -378,6 +390,40 @@ mod tests {
     fn parses_wikilinks() {
         let content = "see [[alpha]] and [[ beta ]] plus [[alpha]] again";
         assert_eq!(parse_links(content), vec!["alpha", "beta", "alpha"]);
+    }
+
+    #[test]
+    fn parse_links_strips_aliases_and_anchors() {
+        let content = "[[alpha|See Alpha]] [[beta#Part]] [[alpha.md#^blk]]";
+        assert_eq!(parse_links(content), vec!["alpha", "beta", "alpha.md"]);
+        // Markdown links and embeds are links too; external URLs are not
+        // vault targets.
+        let content = "[go](notes/guide.md#Setup) ![[pic.png]] [web](https://x.dev)";
+        assert_eq!(parse_links(content), vec!["notes/guide.md", "pic.png"]);
+    }
+
+    #[test]
+    fn replace_links_preserves_alias_anchor_and_form() {
+        assert_eq!(
+            replace_links("[[alpha|See Alpha]]", "alpha", "beta"),
+            "[[beta|See Alpha]]"
+        );
+        assert_eq!(
+            replace_links("[[alpha#Part]]", "alpha", "beta"),
+            "[[beta#Part]]"
+        );
+        assert_eq!(
+            replace_links("![[alpha.png|300]]", "alpha", "beta"),
+            "![[alpha.png|300]]"
+        );
+        assert_eq!(
+            replace_links("[go](alpha.md#Part)", "alpha", "beta"),
+            "[go](beta#Part)"
+        );
+        assert_eq!(
+            replace_links("[see]([[alpha]])", "alpha", "beta"),
+            "[see]([[beta]])"
+        );
     }
 
     #[test]
