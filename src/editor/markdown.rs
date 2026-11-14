@@ -1159,9 +1159,9 @@ mod tests {
 
     #[test]
     fn indent_guide_levels_follow_tab_width() {
-        assert_eq!(indent_guide_levels(0, 8), vec![]);
-        assert_eq!(indent_guide_levels(1, 8), vec![]);
-        assert_eq!(indent_guide_levels(7, 8), vec![]);
+        assert_eq!(indent_guide_levels(0, 8), Vec::<u32>::new());
+        assert_eq!(indent_guide_levels(1, 8), Vec::<u32>::new());
+        assert_eq!(indent_guide_levels(7, 8), Vec::<u32>::new());
         assert_eq!(indent_guide_levels(8, 8), vec![1]);
         assert_eq!(indent_guide_levels(16, 8), vec![1, 2]);
         // 11 columns: level 1 only (no rounding, just integer division).
@@ -1169,7 +1169,7 @@ mod tests {
         assert_eq!(indent_guide_levels(24, 8), vec![1, 2, 3]);
         // Custom step, and a step of zero can never divide.
         assert_eq!(indent_guide_levels(6, 3), vec![1, 2]);
-        assert_eq!(indent_guide_levels(8, 0), vec![]);
+        assert_eq!(indent_guide_levels(8, 0), Vec::<u32>::new());
     }
 
     #[test]

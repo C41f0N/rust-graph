@@ -251,6 +251,21 @@ const TAB_DIGITS: [KeyboardKey; 9] = [
 ];
 
 pub fn handle_input(rl: &mut RaylibHandle) {
+    // The whiteboard is a view of the active note, so the tab strip stays
+    // interactive while it is showing; everything else belongs to the board.
+    if crate::editor::board::is_open() {
+        let (bbx, bby, bbw, _) = crate::editor::panel_bounds();
+        let tab_y = bby + config::EDITOR_HEADER_HEIGHT;
+        if crate::editor::tabs::handle_bar_wheel(rl, bbx, tab_y, bbw) {
+            return;
+        }
+        if crate::editor::tabs::handle_bar_click(rl, bbx, tab_y, bbw) {
+            return;
+        }
+        crate::editor::board::handle_input(rl);
+        return;
+    }
+
     // Keep a trailing empty line reachable before any navigation this frame.
     buffer::ensure_trailing_newline();
 

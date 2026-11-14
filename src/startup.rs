@@ -919,6 +919,7 @@ mod tests {
 
     #[test]
     fn tutorial_vault_is_populated_and_consistent() {
+        let _guard = crate::graph::processing::TEST_NAV_LOCK.lock().unwrap();
         let parent = temp_parent();
         let dir = create_tutorial_vault(&parent, "My Notes");
         assert!(dir.is_dir());
@@ -976,6 +977,7 @@ mod tests {
 
     #[test]
     fn duplicate_tutorial_name_gets_suffix() {
+        let _guard = crate::graph::processing::TEST_NAV_LOCK.lock().unwrap();
         let parent = temp_parent();
         let first = create_tutorial_vault(&parent, "Notes");
         let second = create_tutorial_vault(&parent, "Notes");
@@ -986,6 +988,7 @@ mod tests {
 
     #[test]
     fn lists_subdirs_sorted_and_skips_hidden() {
+        let _guard = crate::graph::processing::TEST_NAV_LOCK.lock().unwrap();
         let parent = temp_parent();
         crate::filesystem::create_dir(&parent.join("zeta"));
         crate::filesystem::create_dir(&parent.join("alpha"));

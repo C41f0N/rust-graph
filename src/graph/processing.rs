@@ -407,6 +407,7 @@ pub enum ContextRow {
     OpenSubGraph,
     FoldSubGraph,
     UnwrapSubGraph,
+    Board,
     SetHeader,
 }
 
@@ -420,6 +421,7 @@ impl ContextRow {
             ContextRow::OpenSubGraph => "Open Sub-Graph",
             ContextRow::FoldSubGraph => "Fold Sub-Graph",
             ContextRow::UnwrapSubGraph => "Unwrap Sub-Graph",
+            ContextRow::Board => "Whiteboard",
             ContextRow::SetHeader => "Set Header",
         }
     }
@@ -445,13 +447,14 @@ impl ContextRow {
             ContextRow::OpenSubGraph => crate::ui::ACCENT_STRONG,
             ContextRow::FoldSubGraph => Color::new(255, 255, 255, 32),
             ContextRow::UnwrapSubGraph => Color::new(255, 255, 255, 32),
+            ContextRow::Board => crate::ui::ACCENT_STRONG,
             ContextRow::SetHeader => crate::ui::ACCENT_STRONG,
         }
     }
 
-    // 0 rename, 1 delete, 2 clipboard, 3 sub-graph actions, 4 header.
-    // Separators are drawn between groups so the conditional rows read as
-    // one block.
+    // 0 rename, 1 delete, 2 clipboard, 3 sub-graph actions, 4 whiteboard,
+    // 5 header. Separators are drawn between groups so the conditional rows
+    // read as one block.
     pub fn group(self) -> u8 {
         match self {
             ContextRow::Rename => 0,
@@ -460,7 +463,8 @@ impl ContextRow {
             ContextRow::OpenSubGraph
             | ContextRow::FoldSubGraph
             | ContextRow::UnwrapSubGraph => 3,
-            ContextRow::SetHeader => 4,
+            ContextRow::Board => 4,
+            ContextRow::SetHeader => 5,
         }
     }
 }
@@ -592,6 +596,15 @@ pub fn context_menu_rows(idx: Option<usize>, nodes: &[Node]) -> Vec<ContextRow> 
                 if node.has_subgraph {
                     rows.push(ContextRow::OpenSubGraph);
                 }
+            }
+        }
+    }
+    // A whiteboard is attached to a concrete Markdown file. Ghost nodes and
+    // folder-backed sub-graph roots have no note to name the sidecar after.
+    if let Some(i) = idx {
+        if let Some(node) = nodes.get(i) {
+            if node.path.is_file() {
+                rows.push(ContextRow::Board);
             }
         }
     }

@@ -68,6 +68,38 @@ pub fn create_file(path: &Path, content: &str) {
 
 pub fn delete_file(path: &Path) {
     let _ = fs::remove_file(path);
+    delete_board(path);
+}
+
+// The vector whiteboard attached to a note: a JSON sidecar with the same stem
+// (`note.md` -> `note.board.json`).
+pub fn board_path(note_path: &Path) -> PathBuf {
+    let stem = note_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    note_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{}.board.json", stem))
+}
+
+pub fn delete_board(note_path: &Path) {
+    let board = board_path(note_path);
+    if board.is_file() {
+        let _ = fs::remove_file(board);
+    }
+}
+
+fn rename_board(old: &Path, new: &Path) {
+    let old_board = board_path(old);
+    if !old_board.is_file() {
+        return;
+    }
+    let new_board = board_path(new);
+    if new_board != old_board {
+        let _ = fs::rename(old_board, new_board);
+    }
 }
 
 pub fn create_dir(path: &Path) {
@@ -117,7 +149,11 @@ pub fn rename_file(old: &Path, new_stem: &str) -> bool {
         if new_path.exists() {
             return false;
         }
-        return fs::rename(old, &new_path).is_ok();
+        let renamed = fs::rename(old, &new_path).is_ok();
+        if renamed {
+            rename_board(old, &new_path);
+        }
+        return renamed;
     }
     false
 }
@@ -448,6 +484,27 @@ mod tests {
         std::fs::write(&dir.join("c.md"), "x").unwrap();
         std::fs::write(&dir.join("b.md"), "x").unwrap();
         assert!(!rename_file(&dir.join("c.md"), "b"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn board_sidecar_follows_rename_and_delete() {
+        let dir = std::env::temp_dir().join("rg_board_sidecar_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.md");
+        std::fs::write(&old, "note").unwrap();
+        std::fs::write(board_path(&old), "{\"version\":1}").unwrap();
+
+        assert!(rename_file(&old, "new"));
+        assert!(dir.join("new.md").exists());
+        assert!(dir.join("new.board.json").exists());
+        assert!(!dir.join("old.board.json").exists());
+
+        delete_file(&dir.join("new.md"));
+        assert!(!dir.join("new.md").exists());
+        assert!(!dir.join("new.board.json").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

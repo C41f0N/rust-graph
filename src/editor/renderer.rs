@@ -340,6 +340,57 @@ pub fn draw(d: &mut RaylibDrawHandle, editor_open: bool, editor_dimentions: Vect
             d.draw_rectangle_lines(fs_bx, fs_by, fs_bw, fs_bw, fs_icon_color);
         }
 
+        // "Whiteboard" / "Markdown" toggle: only shown when the note already
+        // has a board (or while that board is showing). Creating the first
+        // board is a graph right-click action, so this header never creates
+        // one by accident.
+        let board_open = crate::editor::board::is_open();
+        let board_note = crate::editor::tabs::active_path();
+        let has_board = board_note
+            .as_ref()
+            .map(|p| crate::editor::board::has_board(p))
+            .unwrap_or(false);
+        let mut left_of_subgraph = fs_x;
+        if board_open || has_board {
+            let label = if board_open { "Markdown" } else { "Board" };
+            let bw = text::measure(&d, label, config::EDITOR_FONT_SIZE);
+            let bx = fs_x - bw - 16;
+            let by = header_text_y;
+            left_of_subgraph = bx;
+            let over_board = {
+                let m = d.get_mouse_position();
+                m.x as i32 >= bx
+                    && m.x as i32 <= bx + bw
+                    && m.y as i32 >= by
+                    && m.y as i32 <= by + config::EDITOR_FONT_SIZE
+            };
+            let pill = Rectangle::new(
+                (bx - 7) as f32,
+                (by - 3) as f32,
+                (bw + 14) as f32,
+                (config::EDITOR_FONT_SIZE + 6) as f32,
+            );
+            ui::surface(
+                d,
+                pill,
+                0.35,
+                if over_board { ui::ACCENT_SOFT } else { ui::SURFACE_HOVER },
+            );
+            text::draw(
+                d,
+                label,
+                bx,
+                by,
+                config::EDITOR_FONT_SIZE,
+                if over_board { ui::TEXT } else { ui::TEXT_SECONDARY },
+            );
+            if over_board && d.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT) {
+                if let Some(path) = board_note.as_ref() {
+                    crate::editor::board::toggle(path);
+                }
+            }
+        }
+
         // "Open sub-graph" button (leftmost), only when the active tab's note has a
         // companion sub-graph folder. Checked via the filesystem (the node
         // index may be stale after a graph regen; the path never lies).
@@ -352,7 +403,7 @@ pub fn draw(d: &mut RaylibDrawHandle, editor_open: bool, editor_dimentions: Vect
         if has_subgraph {
             let sg_label = ">>";
             let sg_w = text::measure(&d, sg_label, config::EDITOR_FONT_SIZE);
-            let sg_x = fs_x - sg_w - 10;
+            let sg_x = left_of_subgraph - sg_w - 10;
             let sg_y = header_text_y;
             let over_sg = {
                 let m = d.get_mouse_position();
@@ -585,6 +636,28 @@ pub fn draw(d: &mut RaylibDrawHandle, editor_open: bool, editor_dimentions: Vect
             if hx > editor_x + padding + label_w + config::scaled_size(12) {
                 text::draw(&mut *d, &hint, hx, ty, fs, ui::TEXT_MUTED);
             }
+        }
+
+        // The whiteboard replaces the whole text body while active; the tab
+        // strip and heading bar above stay live so tabs and the Markdown
+        // toggle remain reachable.
+        if crate::editor::board::is_open() {
+            crate::editor::board::draw(d);
+            if !fullscreen {
+                d.draw_rectangle_rounded_lines_ex(
+                    Rectangle::new(
+                        editor_x as f32,
+                        editor_y as f32,
+                        editor_width as f32,
+                        editor_height as f32,
+                    ),
+                    0.035,
+                    12,
+                    1.0,
+                    ui::BORDER_STRONG,
+                );
+            }
+            return;
         }
 
         // The filename title is the first thing in the scrollable document.

@@ -368,6 +368,11 @@ fn activate_with(idx: usize, view_w: i32, preloaded: Option<Vec<String>>) {
         return;
     }
     let prev = *ACTIVE.read().unwrap();
+    if prev != Some(idx) {
+        // The board is a view of one note, not a tab: switching documents
+        // leaves it (saving any pending stroke first).
+        crate::editor::board::close();
+    }
     if let Some(p) = prev {
         if p != idx {
             store_active_globals(&mut tabs[p]);
@@ -558,6 +563,8 @@ pub fn close(idx: usize) -> bool {
     let was_active = active == Some(idx);
 
     if was_active {
+        // A closed note cannot keep showing its attached board.
+        crate::editor::board::close();
         store_active_globals(&mut tabs[idx]);
     } else if let Some(a) = active {
         if a > idx {

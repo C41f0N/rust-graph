@@ -237,7 +237,18 @@ fn main() {
             // opens here, once the lock is released.
             let mut deferred_open_ok = true;
             if let Some((path, name)) = editor::OPEN_NOTE_REQUESTED.write().unwrap().take() {
+                // A different document is coming into view; the attached board
+                // belongs to the old one.
+                editor::board::close();
                 deferred_open_ok = editor::tabs::open(&path, &name).is_ok();
+            }
+
+            // A graph "Whiteboard" action: open the note, then show (and on
+            // first use create) its `.board.json` sidecar.
+            if let Some((path, name)) = editor::OPEN_BOARD_REQUESTED.write().unwrap().take() {
+                if editor::tabs::open(&path, &name).is_ok() && editor::board::open(&path) {
+                    editor_open = true;
+                }
             }
 
             // A `[[note#heading]]` click carried an anchor: jump to it once the
@@ -301,6 +312,12 @@ fn main() {
             }
 
             graph::input_handler::handle_input(&mut rl, &mut editor_open);
+        }
+
+        // Leaving the editor (X, Esc, G to graph, last tab closed) also leaves
+        // the attached board view; close() flushes any in-flight stroke.
+        if !editor_open {
+            editor::board::close();
         }
 
         // The Ctrl+K palette consumes its frames, so advance the graph's focus

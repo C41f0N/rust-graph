@@ -1164,6 +1164,34 @@ pub fn handle_input(rl: &mut RaylibHandle, editor_open: &mut bool) {
                 }
                 return;
             }
+            Some(ContextRow::Board) => {
+                // Defer to main: opening the note and creating/loading the
+                // JSON sidecar must happen after the graph's locks are
+                // released (same pattern as SetHeader).
+                let idx = *context_node;
+                *context_node = None;
+                if let Some(idx) = idx {
+                    let target = nodes.get(idx).map(|n| (n.path.clone(), n.name.clone()));
+                    drop(nodes);
+                    drop(dragging_node);
+                    drop(hover_node);
+                    drop(selected_node);
+                    drop(delete_pending);
+                    drop(editing_node);
+                    drop(adding_note);
+                    drop(adding_name);
+                    drop(context_node);
+                    drop(context_pos);
+                    drop(renaming);
+                    drop(rename_name);
+                    drop(dir_path);
+                    drop(context_empty);
+                    if let Some((path, name)) = target {
+                        *crate::editor::OPEN_BOARD_REQUESTED.write().unwrap() = Some((path, name));
+                    }
+                }
+                return;
+            }
             Some(ContextRow::SetHeader) => {
                 // Defer to main.rs: it spawns the native file dialog on a worker
                 // thread, then copies the pick into assets/ and attaches it as

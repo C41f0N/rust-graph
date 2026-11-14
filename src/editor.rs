@@ -28,6 +28,11 @@ pub static G_TO_GRAPH_LATCH: AtomicBool = AtomicBool::new(false);
 // (same deferred-consumer pattern as CLOSE_REQUESTED).
 pub static OPEN_NOTE_REQUESTED: RwLock<Option<(PathBuf, String)>> = RwLock::new(None);
 
+// Set by the graph's "Whiteboard" context row. Main opens the note as usual,
+// then activates its `.board.json` sidecar (creating it on first use). File
+// work is deferred for the same reason as OPEN_NOTE_REQUESTED.
+pub static OPEN_BOARD_REQUESTED: RwLock<Option<(PathBuf, String)>> = RwLock::new(None);
+
 // Heading/block anchor from the link that requested the open (`[[note#H]]`).
 // Main consumes it right after the target tab is active and scrolls there.
 // Empty means "open at the top / keep the current scroll".
@@ -135,6 +140,7 @@ pub fn preview_banner_height() -> i32 {
 
 pub mod autocomplete;
 pub mod blocks;
+pub mod board;
 pub mod buffer;
 pub mod command;
 pub mod document;

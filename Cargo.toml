@@ -13,4 +13,6 @@ raylib_imgui = "1.0.1"
 # chain, so the binary no longer demands libwayland-client just to load.
 # GTK3 is present on virtually every desktop distro and is bundleable.
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 #raylib-rs = "0.1.0"
