@@ -38,9 +38,6 @@ pub struct NoteEntry {
     // that would only be reachable by descending into a nested graph is
     // recognisable at a glance.
     pub nested: bool,
-    // A referenced-but-missing note: it has a graph node (a ghost) but no
-    // file on disk yet. Shown so the user can open and materialise it.
-    pub ghost: bool,
 }
 
 pub struct PaletteState {
@@ -120,28 +117,27 @@ fn build_index(root: &Path) -> Vec<NoteEntry> {
 // (referenced-but-missing) notes. Split out so tests can exercise ghost
 // merging without mutating the global NODES list.
 fn build_index_with_ghosts(root: &Path, ghosts: Vec<(String, PathBuf)>) -> Vec<NoteEntry> {
-    // (name, path, is_ghost): real files first, then referenced-but-missing
-    // graph nodes so Ctrl+K can find a [[link]] target that has no file yet.
-    let mut raw: Vec<(String, PathBuf, bool)> = crate::filesystem::scan_tree(root)
+    // Real files first, then referenced-but-missing graph nodes.
+    let mut raw: Vec<(String, PathBuf)> = crate::filesystem::scan_tree(root)
         .into_iter()
-        .map(|p| (stem(&p), p, false))
+        .map(|p| (stem(&p), p))
         .collect();
 
     for (name, path) in ghosts {
         // A note that was materialised after the last graph rebuild may still
         // have both a real file and a stale ghost node; keep the real one.
-        if raw.iter().any(|(_, p, _)| *p == path) {
+        if raw.iter().any(|(_, p)| *p == path) {
             continue;
         }
-        raw.push((name, path, true));
+        raw.push((name, path));
     }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for (name, _, _) in &raw {
+    for (name, _) in &raw {
         *counts.entry(name.clone()).or_insert(0) += 1;
     }
     raw.into_iter()
-        .map(|(name, path, ghost)| {
+        .map(|(name, path)| {
             let rel_dir = path
                 .parent()
                 .and_then(|par| par.strip_prefix(root).ok())
@@ -161,7 +157,6 @@ fn build_index_with_ghosts(root: &Path, ghosts: Vec<(String, PathBuf)>) -> Vec<N
                 display,
                 path_rel,
                 nested,
-                ghost,
             }
         })
         .collect()
@@ -569,12 +564,7 @@ pub fn draw(d: &mut RaylibDrawHandle) {
         }
         let idx = st.matches[off + (r - jrow)];
         let e = &st.index[idx];
-        let mut label = crate::journal::pretty_name(&e.display);
-        // A ghost has no file yet; say so instead of letting the row look
-        // like an ordinary note that happens to fail to open.
-        if e.ghost {
-            label.push_str("  (ghost)");
-        }
+        let label = crate::journal::pretty_name(&e.display);
         text::draw(
             d,
             &label,
@@ -615,7 +605,6 @@ mod tests {
                 display: n.to_string(),
                 path_rel: n.to_string(),
                 nested: false,
-                ghost: false,
             })
             .collect();
         let mut st = PaletteState {
@@ -769,9 +758,8 @@ mod tests {
         );
 
         let real = index.iter().find(|e| e.name == "real").unwrap();
-        assert!(!real.ghost);
+        assert_eq!(real.path, root.join("real.md"));
         let ghost = index.iter().find(|e| e.name == "ghost").unwrap();
-        assert!(ghost.ghost, "missing target is marked as a ghost");
         assert_eq!(ghost.path, ghost_path);
         assert!(!ghost.path.is_file(), "ghost has no file yet");
 
@@ -786,7 +774,6 @@ mod tests {
             1,
             "no duplicate when the ghost was materialised"
         );
-        assert!(!index.iter().find(|e| e.name == "real").unwrap().ghost);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -800,7 +787,6 @@ mod tests {
             display: "ghost".to_string(),
             path_rel: "ghost".to_string(),
             nested: false,
-            ghost: true,
         });
         recompute(&mut st);
         assert_eq!(st.matches, vec![0], "the ghost is the exact match");
