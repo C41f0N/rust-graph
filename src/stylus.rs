@@ -25,6 +25,7 @@ use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,41 @@ static QUEUE: OnceLock<Mutex<VecDeque<Event>>> = OnceLock::new();
 static OUTPUT: OnceLock<Mutex<OutputState>> = OnceLock::new();
 static X11: OnceLock<Mutex<Option<XConnection>>> = OnceLock::new();
 static EVDEV_WATCHER: OnceLock<()> = OnceLock::new();
+static PRESSURE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static TOUCHING: AtomicBool = AtomicBool::new(false);
+static ERASER_LAST: AtomicBool = AtomicBool::new(false);
+
+// Mouse-only input has no pressure sensor, so it draws at full width. Stylus
+// pressure is only meaningful while the nib is down.
+pub fn pressure() -> f32 {
+    if TOUCHING.load(Ordering::Relaxed) {
+        f32::from_bits(PRESSURE.load(Ordering::Relaxed)).max(0.05)
+    } else {
+        1.0
+    }
+}
+
+// True only while the eraser end is actually drawing. Hover alone must not
+// turn a mouse click into an erase.
+pub fn eraser_active() -> bool {
+    ERASER_LAST.load(Ordering::Relaxed) && TOUCHING.load(Ordering::Relaxed)
+}
+
+// Last pen end seen, including hover. Used for the visible size cursor.
+pub fn eraser_selected() -> bool {
+    ERASER_LAST.load(Ordering::Relaxed)
+}
+
+// Tablets usually report only a fraction of their 16-bit pressure range
+// range during normal writing. A gamma curve plus a floor keeps light strokes
+// visible and hard presses reach full width.
+fn pressure_curve(raw: f32) -> f32 {
+    0.2 + 0.8 * raw.clamp(0.0, 1.0).powf(0.4)
+}
+
+fn set_pressure(value: f32) {
+    PRESSURE.store(pressure_curve(value).to_bits(), Ordering::Relaxed);
+}
 
 #[derive(Default)]
 struct OutputState {
@@ -221,6 +257,33 @@ fn is_pen_name(name: &str) -> bool {
     name.contains("stylus") || name.contains("pen") || name.contains("eraser")
 }
 
+// Xwayland tablet valuator 2 is pressure, range 0..65535.
+const XI_PRESSURE_VALUATOR: usize = 2;
+const XI_PRESSURE_SCALE: f64 = 65535.0;
+
+fn valuator_value(event: &XIDeviceEvent, number: usize) -> Option<f64> {
+    let state = &event.valuators;
+    if state.mask.is_null() || state.values.is_null() || state.mask_len <= 0 {
+        return None;
+    }
+    let (mask, values) = (state.mask, state.values);
+    let mut index = 0usize;
+    for byte in 0..state.mask_len as usize {
+        let bits = unsafe { *mask.add(byte) };
+        for bit in 0..8 {
+            if bits & (1 << bit) == 0 {
+                continue;
+            }
+            if byte * 8 + bit == number {
+                let value = unsafe { values.add(index).read() };
+                return value.is_finite().then_some(value);
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
 fn x_button(button: c_int) -> Option<u8> {
     match button {
         1 => Some(LEFT),
@@ -243,6 +306,7 @@ struct XConnection {
     root_width: c_uint,
     root_height: c_uint,
     stylus: Vec<c_int>,
+    erasers: Vec<c_int>,
     last_change: Instant,
 }
 
@@ -283,6 +347,7 @@ impl XConnection {
             root_width,
             root_height,
             stylus: Vec::new(),
+            erasers: Vec::new(),
             last_change: Instant::now() - Duration::from_secs(1),
         };
 
@@ -358,6 +423,7 @@ impl XConnection {
             return;
         }
         let mut ids = Vec::new();
+        let mut erasers = Vec::new();
         for i in 0..count as usize {
             let device = unsafe { &*info.add(i) };
             if device.name.is_null() {
@@ -368,14 +434,21 @@ impl XConnection {
                 .to_lowercase();
             if is_pen_name(&name) {
                 ids.push(device.deviceid);
+                if name.contains("eraser") {
+                    erasers.push(device.deviceid);
+                }
             }
         }
         unsafe { XIFreeDeviceInfo(info) };
-        if ids != self.stylus {
+        if ids != self.stylus || erasers != self.erasers {
             for id in &ids {
                 trace_log(format!("pen device {id}"));
             }
+            for id in &erasers {
+                trace_log(format!("eraser device {id}"));
+            }
             self.stylus = ids;
+            self.erasers = erasers;
         }
     }
 
@@ -403,16 +476,18 @@ impl XConnection {
         } else {
             unsafe { std::ptr::read_unaligned(handle_ptr) }
         };
-        trace_log(format!(
-            "window handle {handle:#x}, root {root:#x}",
-            root = self.root
-        ));
         if handle != 0 && handle <= u32::MAX as c_ulong {
             if let Some((width, height)) = Self::geometry(self.display, handle) {
-                trace_log(format!("app window geometry {width}x{height}"));
                 if self.target != handle {
+                    trace_log(format!(
+                        "window handle {handle:#x}, root {root:#x}",
+                        root = self.root
+                    ));
                     self.select(handle);
                     self.target = handle;
+                }
+                if (width, height) != (self.target_width, self.target_height) {
+                    trace_log(format!("app window geometry {width}x{height}"));
                 }
                 self.target_width = width;
                 self.target_height = height;
@@ -467,16 +542,35 @@ impl XConnection {
             let from_pen =
                 self.stylus.contains(&device.sourceid) || self.stylus.contains(&device.deviceid);
             if from_pen {
-                trace_log(format!(
-                    "XI event {} source {} detail {}",
-                    device.evtype, device.sourceid, device.detail
-                ));
+                let from_eraser = self.erasers.contains(&device.sourceid)
+                    || self.erasers.contains(&device.deviceid);
+                ERASER_LAST.store(from_eraser, Ordering::Relaxed);
+                let raw_pressure = valuator_value(device, XI_PRESSURE_VALUATOR)
+                    .unwrap_or(XI_PRESSURE_SCALE)
+                    / XI_PRESSURE_SCALE;
+                set_pressure(raw_pressure as f32);
+                // Motion events arrive hundreds of times a second; logging each
+                // one makes the pointer visibly lag when debug is enabled.
+                if matches!(device.evtype, XI_BUTTON_PRESS | XI_BUTTON_RELEASE) {
+                    trace_log(format!(
+                        "XI event {} source {} detail {} raw pressure {:.2} -> width {:.2}",
+                        device.evtype,
+                        device.sourceid,
+                        device.detail,
+                        raw_pressure,
+                        pressure_curve(raw_pressure as f32)
+                    ));
+                }
                 match device.evtype {
                     XI_MOTION => {
                         let (x, y) = self.coordinates(device);
                         out.push_back(Event::Move(x, y));
                     }
                     XI_BUTTON_PRESS => {
+                        if valuator_value(device, XI_PRESSURE_VALUATOR).is_none() {
+                            set_pressure(1.0);
+                        }
+                        TOUCHING.store(true, Ordering::Relaxed);
                         if let Some(button) = x_button(device.detail) {
                             out.push_back(Event::Press(button));
                         }
@@ -485,6 +579,8 @@ impl XConnection {
                         if let Some(button) = x_button(device.detail) {
                             out.push_back(Event::Release(button));
                         }
+                        TOUCHING.store(false, Ordering::Relaxed);
+                        set_pressure(0.0);
                     }
                     _ => {}
                 }
@@ -951,6 +1047,18 @@ mod tests {
         assert!(has_bit(&bits, 9));
         assert!(!has_bit(&bits, 1));
         assert!(!has_bit(&bits, 24));
+    }
+
+    #[test]
+    fn light_pressure_is_amplified_without_losing_range() {
+        assert!((pressure_curve(0.0) - 0.2).abs() < 0.001);
+        assert!((pressure_curve(0.1) - 0.519).abs() < 0.01);
+        assert!((pressure_curve(1.0) - 1.0).abs() < 0.001);
+
+        TOUCHING.store(true, Ordering::Relaxed);
+        set_pressure(0.1);
+        assert!((pressure() - 0.519).abs() < 0.01);
+        TOUCHING.store(false, Ordering::Relaxed);
     }
 
     #[test]

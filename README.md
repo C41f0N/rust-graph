@@ -119,6 +119,18 @@ hand-rolled layouts of different densities for trying the app out:
 | Page a large-file preview     | `PgUp` / `PgDn`, or wheel at chunk edge |
 | Switch graph / editor view    | far-left icon dock                     |
 
+## Whiteboard
+
+Open or close a note's whiteboard from the `Board` / `Markdown` switch in the
+editor header. Strokes live in a `note.board.json` sidecar.
+
+The left rail sets pen size, eraser size and board zoom: `-` / `+` step the
+value, the slider scrubs zoom and `Fit` resets zoom and pan. Mouse wheel zooms,
+right-drag pans. The cursor becomes a size-accurate ring over the canvas. Pen
+pressure follows the stylus with a tapered, textured stroke; the eraser end
+truly removes ink (undoable). `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+S` and `Esc` work
+inside the board too.
+
 ## Stylus / touchscreen on Linux
 
 raylib's GLFW backend has no tablet or touch protocol support. When a pen is
@@ -131,7 +143,7 @@ input, so taps, drags and hover work across the graph and editor. No special
 If XInput2 is unavailable, the app falls back to reading evdev directly; that
 path needs read access to `/dev/input/event*` (usually membership of the
 `input` group). Set `RUST_GRAPH_STYLUS_DEBUG=1` to log device discovery and
-injected events to stderr.
+stylus contact (with raw pressure) to stderr.
 
 ## Building and running
 

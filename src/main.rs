@@ -17,6 +17,20 @@ mod sidebar;
 mod startup;
 #[cfg(target_os = "linux")]
 mod stylus;
+#[cfg(not(target_os = "linux"))]
+mod stylus {
+    pub fn pressure() -> f32 {
+        1.0
+    }
+
+    pub fn eraser_active() -> bool {
+        false
+    }
+
+    pub fn eraser_selected() -> bool {
+        false
+    }
+}
 mod ui;
 
 use graph::processing::*;
