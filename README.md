@@ -119,6 +119,20 @@ hand-rolled layouts of different densities for trying the app out:
 | Page a large-file preview     | `PgUp` / `PgDn`, or wheel at chunk edge |
 | Switch graph / editor view    | far-left icon dock                     |
 
+## Stylus / touchscreen on Linux
+
+raylib's GLFW backend has no tablet or touch protocol support. When a pen is
+plugged in, the app switches GLFW to its X11 backend and listens for XInput2
+stylus events (Xwayland exposes the compositor's tablet this way). Pen motion,
+tip contact and barrel buttons are injected into raylib as ordinary mouse
+input, so taps, drags and hover work across the graph and editor. No special
+`/dev/input` permissions are needed on X11/Xwayland.
+
+If XInput2 is unavailable, the app falls back to reading evdev directly; that
+path needs read access to `/dev/input/event*` (usually membership of the
+`input` group). Set `RUST_GRAPH_STYLUS_DEBUG=1` to log device discovery and
+injected events to stderr.
+
 ## Building and running
 
 Rust (2024 edition) and a C toolchain for raylib/GLFW are all you need.

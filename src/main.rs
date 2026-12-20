@@ -15,6 +15,8 @@ mod journal;
 mod notice;
 mod sidebar;
 mod startup;
+#[cfg(target_os = "linux")]
+mod stylus;
 mod ui;
 
 use graph::processing::*;
@@ -109,6 +111,8 @@ fn main() {
     let mut editor_dimentions;
 
     // 1. Initialize the Raylib window and context
+    #[cfg(target_os = "linux")]
+    stylus::pre_init();
     let (mut rl, thread) = raylib::init()
         .size(width, height)
         .title("Raylib Nodes")
@@ -171,6 +175,12 @@ fn main() {
             // longer reflects the new size: wake the sim to re-balance.
             wake_simulation();
         }
+
+        // GLFW has no touch/tablet backend, so stylus taps never reach raylib's
+        // mouse state. Fold them in before any view reads input; every click,
+        // drag and hover path then sees them as ordinary mouse events.
+        #[cfg(target_os = "linux")]
+        stylus::apply(&mut rl);
 
         // Process a font selection from the settings dialog: load (or clear)
         // the active custom font. Needs the raylib handle, so it happens here

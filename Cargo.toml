@@ -7,7 +7,7 @@ edition = "2024"
 dirs = "6"
 libc = "0.2"
 rand = "0.10.1"
-raylib = { version = "6.0.0", features = ["GLFW_BUILD_WAYLAND", "SUPPORT_FILEFORMAT_JPG", "SUPPORT_FILEFORMAT_BMP", "SUPPORT_FILEFORMAT_TGA", "SUPPORT_IMAGE_GENERATION"] }
+raylib = { version = "6.0.0", features = ["GLFW_BUILD_WAYLAND", "SUPPORT_AUTOMATION_EVENTS", "SUPPORT_FILEFORMAT_JPG", "SUPPORT_FILEFORMAT_BMP", "SUPPORT_FILEFORMAT_TGA", "SUPPORT_IMAGE_GENERATION"] }
 raylib_imgui = "1.0.1"
 # gtk3 backend instead of xdg-portal: drops the ashpd/wayland-client link
 # chain, so the binary no longer demands libwayland-client just to load.
