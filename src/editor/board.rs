@@ -846,91 +846,31 @@ fn erase_strokes(board: &mut Board, eraser: &Stroke) -> Option<Vec<Stroke>> {
 }
 
 // --------------------------------------------------------------------------
-// Ink rendering. A stroke is a chain of soft, pressure-sized dabs with a
-// deterministic tooth, not a hard polygon of flat-coloured segments.
+// Pen rendering: solid, pressure-sized strokes with round joins. No grain or
+// taper; "pen mode" reads as clean ink rather than pencil texture.
 // --------------------------------------------------------------------------
 
 fn color_of(rgb: [u8; 3]) -> Color {
     Color::new(rgb[0], rgb[1], rgb[2], 255)
 }
 
-// Small hash used only for repeatable grain. A stroke must look the same every
-// frame, so no time- or pointer-dependent randomness.
-fn grain(seed: u32) -> f32 {
-    let mut x = seed.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    x as f32 / u32::MAX as f32
-}
+fn draw_pen_stroke(d: &mut impl RaylibDraw, stroke: &Stroke, origin: (f32, f32), scale: f32) {
+    let color = color_of(stroke.color);
+    let point = |p: &[f32; 2]| Vector2::new(origin.0 + p[0] * scale, origin.1 + p[1] * scale);
+    let radius_at =
+        |index: usize| (stroke.width * scale * 0.5 * stroke.pressure_at(index)).max(0.5);
 
-fn taper(index: usize, count: usize) -> f32 {
-    if count <= 1 {
-        return 1.0;
+    if stroke.points.len() == 1 {
+        d.draw_circle_v(point(&stroke.points[0]), radius_at(0), color);
+        return;
     }
-    let band = ((count as f32 * 0.12).round() as usize).max(2);
-    let edge = (index.min(count - 1 - index) + 1) as f32 / (band as f32 + 1.0);
-    let t = edge.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn draw_ink(
-    d: &mut impl RaylibDraw,
-    stroke: &Stroke,
-    origin: (f32, f32),
-    scale: f32,
-    stroke_index: usize,
-    background: [u8; 3],
-) {
-    let samples = sampled_points(stroke);
-    let count = samples.len();
-    for (i, (point, pressure)) in samples.iter().enumerate() {
-        let x = origin.0 + point[0] * scale;
-        let y = origin.1 + point[1] * scale;
-        let radius = ((stroke.width * scale * 0.5)
-            * pressure.clamp(0.12, 1.0)
-            * (0.35 + 0.65 * taper(i, count)))
-        .max(0.45);
-        let seed = (stroke_index as u32).wrapping_mul(7919) ^ (i as u32).wrapping_mul(131);
-        let center = Vector2::new(x, y);
-
-        d.draw_circle_v(
-            center,
-            radius,
-            Color::new(stroke.color[0], stroke.color[1], stroke.color[2], 155),
-        );
-
-        // One dark fleck per dab, plus a paper-tooth gap on alternate dabs.
-        // Grain is cheap, but drawing it for every pixel of a long stroke is
-        // what made the pointer feel laggy, so keep the dab count moderate.
-        if radius > 1.0 {
-            let s = seed ^ 0x517c_c1d7;
-            let angle = grain(s) * std::f32::consts::TAU;
-            let distance = grain(s + 1) * radius * 0.85;
-            let dot = 0.35 + grain(s + 2) * radius * 0.22;
-            let offset = Vector2::new(x + angle.cos() * distance, y + angle.sin() * distance);
-            let alpha = 30 + (grain(s + 3) * 55.0) as u8;
-            d.draw_circle_v(
-                offset,
-                dot,
-                Color::new(stroke.color[0], stroke.color[1], stroke.color[2], alpha),
-            );
-        }
-        if radius > 1.2 && i % 2 == 0 {
-            let s = seed ^ 0xa5a5_a5a5;
-            let angle = grain(s) * std::f32::consts::TAU;
-            let distance = grain(s + 1) * radius * 0.55;
-            let dot = 0.4 + grain(s + 2) * radius * 0.16;
-            let offset = Vector2::new(x + angle.cos() * distance, y + angle.sin() * distance);
-            let alpha = 25 + (grain(s + 3) * 35.0) as u8;
-            d.draw_circle_v(
-                offset,
-                dot,
-                Color::new(background[0], background[1], background[2], alpha),
-            );
-        }
+    for (index, pair) in stroke.points.windows(2).enumerate() {
+        let thickness = radius_at(index) + radius_at(index + 1);
+        d.draw_line_ex(point(&pair[0]), point(&pair[1]), thickness, color);
+    }
+    // Round caps/joins keep a pressure change from leaving polygonal corners.
+    for index in 0..stroke.points.len() {
+        d.draw_circle_v(point(&stroke.points[index]), radius_at(index), color);
     }
 }
 
@@ -1083,26 +1023,19 @@ pub fn draw(d: &mut RaylibDrawHandle) {
 
         let origin = (canvas.0 as f32, canvas.1 as f32);
         let scale = canvas.2 as f32 / board.width.max(1) as f32;
-        for (index, stroke) in board.strokes.iter().enumerate() {
+        for stroke in &board.strokes {
             if stroke.tool == Tool::Eraser {
                 // Boards saved before true erasing stored paint-over strokes.
                 draw_flat_stroke(&mut d, stroke, origin, scale, color_of(board.background));
             } else {
-                draw_ink(&mut d, stroke, origin, scale, index, board.background);
+                draw_pen_stroke(&mut d, stroke, origin, scale);
             }
         }
         if let Some(current) = open.current.as_ref() {
             if current.tool == Tool::Eraser {
                 draw_flat_stroke(&mut d, current, origin, scale, color_of(board.background));
             } else {
-                draw_ink(
-                    &mut d,
-                    current,
-                    origin,
-                    scale,
-                    board.strokes.len(),
-                    board.background,
-                );
+                draw_pen_stroke(&mut d, current, origin, scale);
             }
         }
 
