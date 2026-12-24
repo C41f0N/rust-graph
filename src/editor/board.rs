@@ -10,7 +10,7 @@ use raylib::ffi;
 use raylib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::config;
@@ -31,7 +31,6 @@ const PEN_MIN: f32 = 2.0;
 const PEN_MAX: f32 = 48.0;
 const ERASER_MIN: f32 = 8.0;
 const ERASER_MAX: f32 = 140.0;
-const SIZE_STEP: f32 = 2.0;
 
 // Board zoom is separate from text zoom. 1.0 is fit-to-panel.
 const ZOOM_MIN: f32 = 0.25;
@@ -47,8 +46,11 @@ const TOOLBAR_H: i32 = 42;
 const BUTTON_H: i32 = 26;
 const BUTTON_GAP: i32 = 8;
 const SIDE_PAD: i32 = 14;
-const SIDE_BAR_W: i32 = 78;
+const SIDE_BAR_W: i32 = 124;
 const SIDE_GAP: i32 = 12;
+const RAIL_SLIDER_H: i32 = 24;
+const RAIL_BUTTON_H: i32 = 28;
+const SLIDER_THUMB_R: i32 = 6;
 const PEN_W: i32 = 54;
 const ERASER_W: i32 = 64;
 const CLEAR_W: i32 = 54;
@@ -151,9 +153,11 @@ static PEN_SIZE: RwLock<f32> = RwLock::new(DEFAULT_WIDTH);
 static ERASER_SIZE: RwLock<f32> = RwLock::new(DEFAULT_ERASER_WIDTH);
 static ZOOM: RwLock<f32> = RwLock::new(1.0);
 static PAN: RwLock<[f32; 2]> = RwLock::new([0.0, 0.0]);
-static ZOOM_DRAG: AtomicBool = AtomicBool::new(false);
 static PAN_LAST: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+// 0 = idle, 1 = pen size, 2 = eraser size, 3 = zoom. A press on a rail slider
+// owns the pointer until release so dragging past the rail still tracks.
+static SLIDER_DRAG: AtomicU8 = AtomicU8::new(0);
 
 // --------------------------------------------------------------------------
 // Paths, load and save
@@ -211,7 +215,7 @@ pub fn close() {
     save();
     *OPEN.write().unwrap() = None;
     set_custom_cursor(false);
-    ZOOM_DRAG.store(false, Ordering::Relaxed);
+    SLIDER_DRAG.store(0, Ordering::Relaxed);
     *PAN_LAST.lock().unwrap() = None;
 }
 
@@ -500,83 +504,118 @@ fn hit(rect: (i32, i32, i32, i32), mx: i32, my: i32) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SideControl {
-    PenLess,
-    PenMore,
-    EraserLess,
-    EraserMore,
+    PenSlider,
+    EraserSlider,
+    ZoomSlider,
     ZoomLess,
-    ZoomMore,
     ZoomReset,
-    ZoomTrack,
+    ZoomMore,
 }
 
-// Left rail: two size steppers over a zoom slider with discrete +/- and reset.
+// Left rail: full-width sliders for pen/eraser size and zoom, then a tidy
+// minus / fit / plus row. Labels sit above each slider using the same metrics
+// as the renderer, so the rail scales cleanly with the UI text zoom.
 fn side_controls(rect: (i32, i32, i32, i32)) -> Vec<(SideControl, (i32, i32, i32, i32))> {
     let bar = side_bar_rect(rect);
-    let pad = config::scaled_size(8);
+    let pad = config::scaled_size(12);
     let x = bar.0 + pad;
     let w = (bar.2 - 2 * pad).max(1);
-    let btn = config::scaled_size(22);
+    let small = config::scaled_size(11);
+    let label_gap = config::scaled_size(4);
+    let section_gap = config::scaled_size(14);
+    let slider_h = config::scaled_size(RAIL_SLIDER_H);
+    let button_h = config::scaled_size(RAIL_BUTTON_H);
+    let mut y = bar.1 + pad + small + label_gap;
+
+    let mut out = Vec::with_capacity(6);
+    out.push((SideControl::PenSlider, (x, y, w, slider_h)));
+    y += slider_h + section_gap + small + label_gap;
+    out.push((SideControl::EraserSlider, (x, y, w, slider_h)));
+    y += slider_h + section_gap + small + label_gap;
+    out.push((SideControl::ZoomSlider, (x, y, w, slider_h)));
+    y += slider_h + config::scaled_size(10);
+
     let gap = config::scaled_size(6);
-    let half = (w - gap) / 2;
-    let label_h = config::scaled_size(14);
-    let mut y = bar.1 + pad + label_h;
-
-    let mut out = Vec::new();
-    out.push((SideControl::PenLess, (x, y, half, btn)));
-    out.push((SideControl::PenMore, (x + half + gap, y, half, btn)));
-    y += btn + config::scaled_size(18) + label_h;
-
-    out.push((SideControl::EraserLess, (x, y, half, btn)));
-    out.push((SideControl::EraserMore, (x + half + gap, y, half, btn)));
-    y += btn + config::scaled_size(18) + label_h;
-
-    out.push((SideControl::ZoomLess, (x, y, half, btn)));
-    out.push((SideControl::ZoomMore, (x + half + gap, y, half, btn)));
-    y += btn + gap;
-    out.push((SideControl::ZoomReset, (x, y, w, btn)));
-    y += btn + gap + config::scaled_size(8);
-
-    let track_w = config::scaled_size(10);
-    let track_h = (bar.1 + bar.3 - pad - y).max(config::scaled_size(40));
+    let bw = (w - 2 * gap) / 3;
+    out.push((SideControl::ZoomLess, (x, y, bw, button_h)));
+    out.push((SideControl::ZoomReset, (x + bw + gap, y, bw, button_h)));
+    let last_x = x + 2 * (bw + gap);
     out.push((
-        SideControl::ZoomTrack,
-        (x + (w - track_w) / 2, y, track_w, track_h),
+        SideControl::ZoomMore,
+        (last_x, y, w - 2 * (bw + gap), button_h),
     ));
     out
 }
 
-fn zoom_from_track(track: (i32, i32, i32, i32), my: i32) -> f32 {
-    // Top of the track is high zoom, bottom is low zoom.
-    let t = 1.0 - (my - track.1) as f32 / track.3.max(1) as f32;
-    t_to_zoom(t)
+fn rail_label_y(slider_y: i32) -> i32 {
+    slider_y - config::scaled_size(4) - config::scaled_size(11)
 }
 
-fn apply_side(control: SideControl, track: (i32, i32, i32, i32), my: i32) {
+fn slider_span(rect: (i32, i32, i32, i32)) -> (f32, f32) {
+    let inset = config::scaled_size(SLIDER_THUMB_R) as f32;
+    let start = rect.0 as f32 + inset;
+    let end = (rect.0 + rect.2) as f32 - inset;
+    (start, end.max(start + 1.0))
+}
+
+fn slider_t(rect: (i32, i32, i32, i32), mx: i32) -> f32 {
+    let (start, end) = slider_span(rect);
+    ((mx as f32 - start) / (end - start)).clamp(0.0, 1.0)
+}
+
+fn pen_to_t(width: f32) -> f32 {
+    ((width.clamp(PEN_MIN, PEN_MAX) - PEN_MIN) / (PEN_MAX - PEN_MIN)).clamp(0.0, 1.0)
+}
+
+fn pen_from_t(t: f32) -> f32 {
+    clamp_pen(PEN_MIN + t.clamp(0.0, 1.0) * (PEN_MAX - PEN_MIN))
+}
+
+fn eraser_to_t(width: f32) -> f32 {
+    ((width.clamp(ERASER_MIN, ERASER_MAX) - ERASER_MIN) / (ERASER_MAX - ERASER_MIN)).clamp(0.0, 1.0)
+}
+
+fn eraser_from_t(t: f32) -> f32 {
+    clamp_eraser(ERASER_MIN + t.clamp(0.0, 1.0) * (ERASER_MAX - ERASER_MIN))
+}
+
+fn slider_drag_id(control: SideControl) -> u8 {
     match control {
-        SideControl::PenLess => {
-            let value = *PEN_SIZE.read().unwrap() - SIZE_STEP;
-            *PEN_SIZE.write().unwrap() = clamp_pen(value);
-        }
-        SideControl::PenMore => {
-            let value = *PEN_SIZE.read().unwrap() + SIZE_STEP;
-            *PEN_SIZE.write().unwrap() = clamp_pen(value);
-        }
-        SideControl::EraserLess => {
-            let value = *ERASER_SIZE.read().unwrap() - SIZE_STEP * 2.0;
-            *ERASER_SIZE.write().unwrap() = clamp_eraser(value);
-        }
-        SideControl::EraserMore => {
-            let value = *ERASER_SIZE.read().unwrap() + SIZE_STEP * 2.0;
-            *ERASER_SIZE.write().unwrap() = clamp_eraser(value);
+        SideControl::PenSlider => 1,
+        SideControl::EraserSlider => 2,
+        SideControl::ZoomSlider => 3,
+        SideControl::ZoomLess | SideControl::ZoomReset | SideControl::ZoomMore => 0,
+    }
+}
+
+fn control_for_drag(id: u8) -> Option<SideControl> {
+    match id {
+        1 => Some(SideControl::PenSlider),
+        2 => Some(SideControl::EraserSlider),
+        3 => Some(SideControl::ZoomSlider),
+        _ => None,
+    }
+}
+
+fn apply_slider(control: SideControl, rect: (i32, i32, i32, i32), mx: i32) {
+    let t = slider_t(rect, mx);
+    match control {
+        SideControl::PenSlider => *PEN_SIZE.write().unwrap() = pen_from_t(t),
+        SideControl::EraserSlider => *ERASER_SIZE.write().unwrap() = eraser_from_t(t),
+        SideControl::ZoomSlider => set_zoom(t_to_zoom(t)),
+        SideControl::ZoomLess | SideControl::ZoomReset | SideControl::ZoomMore => {}
+    }
+}
+
+fn apply_side(control: SideControl, rect: (i32, i32, i32, i32), mx: i32) {
+    match control {
+        SideControl::PenSlider | SideControl::EraserSlider | SideControl::ZoomSlider => {
+            SLIDER_DRAG.store(slider_drag_id(control), Ordering::Relaxed);
+            apply_slider(control, rect, mx);
         }
         SideControl::ZoomLess => set_zoom(*ZOOM.read().unwrap() / ZOOM_STEP),
         SideControl::ZoomMore => set_zoom(*ZOOM.read().unwrap() * ZOOM_STEP),
         SideControl::ZoomReset => reset_view(),
-        SideControl::ZoomTrack => {
-            ZOOM_DRAG.store(true, Ordering::Relaxed);
-            set_zoom(zoom_from_track(track, my));
-        }
     }
 }
 
@@ -904,6 +943,69 @@ fn cursor_color(background: [u8; 3]) -> Color {
     }
 }
 
+fn draw_rail_caption(
+    d: &mut impl RaylibDraw,
+    slider: (i32, i32, i32, i32),
+    label: &str,
+    value: &str,
+    font: i32,
+    color: Color,
+) {
+    let y = rail_label_y(slider.1);
+    text::draw(d, label, slider.0, y, font, color);
+    let vw = text::measure(d, value, font);
+    text::draw(d, value, slider.0 + slider.2 - vw, y, font, color);
+}
+
+fn draw_rail_slider(
+    d: &mut impl RaylibDraw,
+    r: (i32, i32, i32, i32),
+    t: f32,
+    active: bool,
+    hovered: bool,
+) {
+    let (start, end) = slider_span(r);
+    let cy = r.1 as f32 + r.3 as f32 / 2.0;
+    let track_h = 4.0;
+    let track_y = cy - track_h / 2.0;
+    let track = Rectangle::new(start, track_y, end - start, track_h);
+    ui::surface(
+        d,
+        track,
+        0.5,
+        if hovered {
+            ui::BORDER_STRONG
+        } else {
+            ui::BORDER
+        },
+    );
+    let thumb_x = start + (end - start) * t.clamp(0.0, 1.0);
+    let fill = if active || hovered {
+        ui::ACCENT
+    } else {
+        Color::new(170, 170, 170, 190)
+    };
+    let filled_w = (thumb_x - start).max(0.0);
+    if filled_w > 1.0 {
+        ui::surface(
+            d,
+            Rectangle::new(start, track_y, filled_w, track_h),
+            0.5,
+            fill,
+        );
+    }
+    let thumb_color = if active || hovered {
+        ui::TEXT
+    } else {
+        ui::TEXT_SECONDARY
+    };
+    d.draw_circle_v(
+        Vector2::new(thumb_x, cy),
+        config::scaled_size(SLIDER_THUMB_R) as f32,
+        thumb_color,
+    );
+}
+
 pub fn draw(d: &mut RaylibDrawHandle) {
     let rect = content_rect();
     let open = OPEN.read().unwrap();
@@ -1039,7 +1141,8 @@ pub fn draw(d: &mut RaylibDrawHandle) {
             }
         }
 
-        // Left rail: two size steppers, zoom buttons/reset, then the slider.
+        // Left rail: full-width sliders for pen/eraser/zoom, then a compact
+        // minus / fit / plus row.
         let bar = side_bar_rect(rect);
         let bar_rect = Rectangle::new(bar.0 as f32, bar.1 as f32, bar.2 as f32, bar.3 as f32);
         ui::surface(&mut d, bar_rect, 0.18, ui::SURFACE);
@@ -1054,72 +1157,114 @@ pub fn draw(d: &mut RaylibDrawHandle) {
                 .map(|(_, r)| *r)
                 .expect("side control exists")
         };
-        let (pen_less, pen_more) = (find(SideControl::PenLess), find(SideControl::PenMore));
-        let (erase_less, erase_more) =
-            (find(SideControl::EraserLess), find(SideControl::EraserMore));
-        let (zoom_less, zoom_more) = (find(SideControl::ZoomLess), find(SideControl::ZoomMore));
-        let center_of = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| (a.0 + b.0 + b.2) / 2;
-
-        let label = format!("Pen {}", PEN_SIZE.read().unwrap().round() as i32);
-        let cx = center_of(pen_less, pen_more);
-        let tw = text::measure(&d, &label, small);
-        text::draw(
-            &mut d,
-            &label,
-            cx - tw / 2,
-            pen_less.1 - small - 2,
-            small,
-            ui::TEXT_SECONDARY,
-        );
-        let label = format!("Erase {}", ERASER_SIZE.read().unwrap().round() as i32);
-        let cx = center_of(erase_less, erase_more);
-        let tw = text::measure(&d, &label, small);
-        text::draw(
-            &mut d,
-            &label,
-            cx - tw / 2,
-            erase_less.1 - small - 2,
-            small,
-            ui::TEXT_SECONDARY,
-        );
+        let pen_slider = find(SideControl::PenSlider);
+        let eraser_slider = find(SideControl::EraserSlider);
+        let zoom_slider = find(SideControl::ZoomSlider);
+        let pen_size = *PEN_SIZE.read().unwrap();
+        let eraser_size = *ERASER_SIZE.read().unwrap();
         let zoom = *ZOOM.read().unwrap();
-        let label = format!("Zoom {:.0}%", zoom * 100.0);
-        let cx = center_of(zoom_less, zoom_more);
-        let tw = text::measure(&d, &label, small);
-        text::draw(
+        let pen_active = tool == Tool::Pen;
+        let eraser_active = tool == Tool::Eraser;
+
+        let divider_y = zoom_slider.1 - config::scaled_size(22);
+        let rail_pad = config::scaled_size(12);
+        d.draw_line(
+            bar.0 + rail_pad,
+            divider_y,
+            bar.0 + bar.2 - rail_pad,
+            divider_y,
+            ui::BORDER,
+        );
+
+        draw_rail_caption(
             &mut d,
-            &label,
-            cx - tw / 2,
-            zoom_less.1 - small - 2,
+            pen_slider,
+            "Pen",
+            &format!("{}", pen_size.round() as i32),
+            small,
+            if pen_active {
+                ui::TEXT
+            } else {
+                ui::TEXT_SECONDARY
+            },
+        );
+        draw_rail_slider(
+            &mut d,
+            pen_slider,
+            pen_to_t(pen_size),
+            pen_active,
+            hit(pen_slider, mx, my),
+        );
+
+        draw_rail_caption(
+            &mut d,
+            eraser_slider,
+            "Eraser",
+            &format!("{}", eraser_size.round() as i32),
+            small,
+            if eraser_active {
+                ui::TEXT
+            } else {
+                ui::TEXT_SECONDARY
+            },
+        );
+        draw_rail_slider(
+            &mut d,
+            eraser_slider,
+            eraser_to_t(eraser_size),
+            eraser_active,
+            hit(eraser_slider, mx, my),
+        );
+
+        draw_rail_caption(
+            &mut d,
+            zoom_slider,
+            "Zoom",
+            &format!("{:.0}%", zoom * 100.0),
             small,
             ui::TEXT_SECONDARY,
         );
+        draw_rail_slider(
+            &mut d,
+            zoom_slider,
+            zoom_to_t(zoom),
+            true,
+            hit(zoom_slider, mx, my),
+        );
 
-        for (control, r) in controls {
-            if control == SideControl::ZoomTrack {
-                let track = Rectangle::new(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32);
-                ui::surface(&mut d, track, 0.5, ui::PANEL_SOLID);
-                ui::border(&mut d, track, 0.5, ui::BORDER);
-                let thumb_h = (r.3 as f32 * 0.18).max(8.0).min(r.3 as f32) as i32;
-                let thumb_y =
-                    r.1 + ((1.0 - zoom_to_t(zoom)) * (r.3 - thumb_h) as f32).round() as i32;
-                let thumb = Rectangle::new(
-                    (r.0 - 3) as f32,
-                    thumb_y as f32,
-                    (r.2 + 6) as f32,
-                    thumb_h as f32,
-                );
-                ui::surface(&mut d, thumb, 0.45, ui::ACCENT);
-                continue;
-            }
+        for control in [
+            SideControl::ZoomLess,
+            SideControl::ZoomReset,
+            SideControl::ZoomMore,
+        ] {
+            let r = find(control);
+            let hovered = hit(r, mx, my);
             let pill = Rectangle::new(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32);
-            ui::surface(&mut d, pill, 0.24, ui::SURFACE_RAISED);
-            ui::border(&mut d, pill, 0.24, ui::BORDER);
+            ui::surface(
+                &mut d,
+                pill,
+                0.24,
+                if hovered {
+                    ui::ACCENT_SOFT
+                } else {
+                    ui::SURFACE_RAISED
+                },
+            );
+            ui::border(
+                &mut d,
+                pill,
+                0.24,
+                if hovered {
+                    ui::BORDER_STRONG
+                } else {
+                    ui::BORDER
+                },
+            );
             let label = match control {
-                SideControl::PenLess | SideControl::EraserLess | SideControl::ZoomLess => "-",
-                SideControl::PenMore | SideControl::EraserMore | SideControl::ZoomMore => "+",
+                SideControl::ZoomLess => "-",
+                SideControl::ZoomMore => "+",
                 SideControl::ZoomReset => "Fit",
-                SideControl::ZoomTrack => unreachable!(),
+                _ => unreachable!(),
             };
             let tw = text::measure(&d, label, small);
             text::draw(
@@ -1211,33 +1356,31 @@ pub fn handle_input(rl: &mut RaylibHandle) {
                 return;
             }
         }
-        let controls = side_controls(rect);
-        let track = controls
-            .iter()
-            .find(|(control, _)| *control == SideControl::ZoomTrack)
-            .map(|(_, r)| *r)
-            .expect("zoom track exists");
-        for (control, r) in controls {
+        for (control, r) in side_controls(rect) {
             if hit(r, mx, my) {
-                apply_side(control, track, my);
+                apply_side(control, r, mx);
                 return;
             }
         }
     }
 
-    // A left drag on the slider owns the pointer until release.
-    if ZOOM_DRAG.load(Ordering::Relaxed) {
+    // A left drag on any rail slider owns the pointer until release, even if
+    // the cursor leaves the rail.
+    let drag = SLIDER_DRAG.load(Ordering::Relaxed);
+    if drag != 0 {
         if down {
-            let track = side_controls(rect)
-                .into_iter()
-                .find(|(control, _)| *control == SideControl::ZoomTrack)
-                .map(|(_, r)| r)
-                .expect("zoom track exists");
-            set_zoom(zoom_from_track(track, my));
+            if let Some(control) = control_for_drag(drag) {
+                if let Some((_, r)) = side_controls(rect)
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == control)
+                {
+                    apply_slider(control, r, mx);
+                }
+            }
             return;
         }
+        SLIDER_DRAG.store(0, Ordering::Relaxed);
         if released {
-            ZOOM_DRAG.store(false, Ordering::Relaxed);
             return;
         }
     }
@@ -1413,6 +1556,20 @@ mod tests {
     fn zoom_band_maps_both_ways() {
         for zoom in [ZOOM_MIN, 0.5, 1.0, 2.0, ZOOM_MAX] {
             assert!((t_to_zoom(zoom_to_t(zoom)) - zoom).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn size_sliders_cover_their_ranges() {
+        assert_eq!(pen_from_t(0.0), PEN_MIN);
+        assert_eq!(pen_from_t(1.0), PEN_MAX);
+        for t in [0.0, 0.25, 0.6, 1.0] {
+            assert!((pen_to_t(pen_from_t(t)) - t).abs() < 0.001);
+        }
+        assert_eq!(eraser_from_t(0.0), ERASER_MIN);
+        assert_eq!(eraser_from_t(1.0), ERASER_MAX);
+        for t in [0.0, 0.25, 0.6, 1.0] {
+            assert!((eraser_to_t(eraser_from_t(t)) - t).abs() < 0.001);
         }
     }
 

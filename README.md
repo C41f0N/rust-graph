@@ -124,10 +124,10 @@ hand-rolled layouts of different densities for trying the app out:
 Open or close a note's whiteboard from the `Board` / `Markdown` switch in the
 editor header. Strokes live in a `note.board.json` sidecar.
 
-The left rail sets pen size, eraser size and board zoom: `-` / `+` step the
-value, the slider scrubs zoom and `Fit` resets zoom and pan. Mouse wheel zooms,
-right-drag pans. The cursor becomes a size-accurate ring over the canvas. Pen
-pressure follows the stylus with solid, round strokes; the eraser end truly
+The left rail has full-width sliders for pen size, eraser size and board zoom,
+plus a `-` / `Fit` / `+` zoom row where `Fit` resets zoom and pan. Mouse wheel
+zooms, right-drag pans. The cursor becomes a size-accurate ring over the canvas.
+Pen pressure follows the stylus with solid, round strokes; the eraser end truly
 removes ink (undoable). `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+S` and `Esc` work inside
 the board too.
 
