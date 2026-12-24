@@ -49,8 +49,25 @@ static OUTPUT: OnceLock<Mutex<OutputState>> = OnceLock::new();
 static X11: OnceLock<Mutex<Option<XConnection>>> = OnceLock::new();
 static EVDEV_WATCHER: OnceLock<()> = OnceLock::new();
 static PRESSURE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static PRESSURE_SENSITIVITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static TOUCHING: AtomicBool = AtomicBool::new(false);
 static ERASER_LAST: AtomicBool = AtomicBool::new(false);
+static PEN_PRESENT: AtomicBool = AtomicBool::new(false);
+
+// Whether a pen/eraser device has been detected. The board only shows its
+// pressure control when this is true, so mouse-only users keep a short rail.
+pub fn pen_present() -> bool {
+    PEN_PRESENT.load(Ordering::Relaxed)
+}
+
+// 0.0 ignores pressure (full width), 1.0 applies the full response curve.
+pub fn pressure_sensitivity() -> f32 {
+    f32::from_bits(PRESSURE_SENSITIVITY.load(Ordering::Relaxed))
+}
+
+pub fn set_pressure_sensitivity(value: f32) {
+    PRESSURE_SENSITIVITY.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
 
 // Mouse-only input has no pressure sensor, so it draws at full width. Stylus
 // pressure is only meaningful while the nib is down.
@@ -74,14 +91,19 @@ pub fn eraser_selected() -> bool {
 }
 
 // Tablets usually report only a fraction of their 16-bit pressure range
-// range during normal writing. A gamma curve plus a floor keeps light strokes
-// visible and hard presses reach full width.
+// during normal writing. A gamma curve plus a floor keeps light strokes
+// visible and hard presses reach full width; the sensitivity setting blends
+// that curve toward a flat full-width stroke.
 fn pressure_curve(raw: f32) -> f32 {
     0.2 + 0.8 * raw.clamp(0.0, 1.0).powf(0.4)
 }
 
+fn pressure_scaled(raw: f32) -> f32 {
+    1.0 - pressure_sensitivity() * (1.0 - pressure_curve(raw))
+}
+
 fn set_pressure(value: f32) {
-    PRESSURE.store(pressure_curve(value).to_bits(), Ordering::Relaxed);
+    PRESSURE.store(pressure_scaled(value).to_bits(), Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -371,6 +393,7 @@ impl XConnection {
             return None;
         }
         connection.xi = major_opcode;
+        connection.query_devices();
         connection.select(root);
         connection.refresh();
         trace_log(format!(
@@ -402,25 +425,46 @@ impl XConnection {
     }
 
     fn select(&self, window: c_ulong) {
+        // Subscribe only to pen slaves. Selecting XI_ALL_DEVICES also claims
+        // events from the regular mouse, which leaves GLFW without clicks.
+        let mut devices = self.stylus.clone();
+        devices.sort_unstable();
+        devices.dedup();
+        if devices.is_empty() {
+            return;
+        }
         let mut bits = [0u8; 8];
         for event in [XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MOTION] {
             bits[event as usize >> 3] |= 1 << (event & 7);
         }
-        let mut mask = XIEventMask {
-            deviceid: XI_ALL_DEVICES,
-            mask_len: XI_MASK_LEN as c_int,
-            mask: bits.as_mut_ptr(),
+        let mut masks: Vec<XIEventMask> = devices
+            .iter()
+            .map(|&deviceid| XIEventMask {
+                deviceid,
+                mask_len: XI_MASK_LEN as c_int,
+                mask: bits.as_mut_ptr(),
+            })
+            .collect();
+        let status = unsafe {
+            XISelectEvents(
+                self.display,
+                window,
+                masks.as_mut_ptr(),
+                masks.len() as c_int,
+            )
         };
-        let status = unsafe { XISelectEvents(self.display, window, &mut mask, 1) };
         unsafe { XFlush(self.display) };
-        trace_log(format!("XI select on {window:#x}: status {status}"));
+        trace_log(format!(
+            "XI select on {window:#x} for {} pen devices: status {status}",
+            masks.len()
+        ));
     }
 
-    fn query_devices(&mut self) {
+    fn query_devices(&mut self) -> bool {
         let mut count = 0;
         let info = unsafe { XIQueryDevice(self.display, XI_ALL_DEVICES, &mut count) };
         if info.is_null() {
-            return;
+            return false;
         }
         let mut ids = Vec::new();
         let mut erasers = Vec::new();
@@ -440,6 +484,9 @@ impl XConnection {
             }
         }
         unsafe { XIFreeDeviceInfo(info) };
+        if !ids.is_empty() {
+            PEN_PRESENT.store(true, Ordering::Relaxed);
+        }
         if ids != self.stylus || erasers != self.erasers {
             for id in &ids {
                 trace_log(format!("pen device {id}"));
@@ -449,7 +496,9 @@ impl XConnection {
             }
             self.stylus = ids;
             self.erasers = erasers;
+            return true;
         }
+        false
     }
 
     // Attach selection to the app's X11 window when possible: XI event
@@ -462,7 +511,7 @@ impl XConnection {
             return;
         }
         self.last_change = now;
-        self.query_devices();
+        let devices_changed = self.query_devices();
 
         if let Some((root_width, root_height)) = Self::geometry(self.display, self.root) {
             self.root_width = root_width;
@@ -485,6 +534,8 @@ impl XConnection {
                     ));
                     self.select(handle);
                     self.target = handle;
+                } else if devices_changed {
+                    self.select(handle);
                 }
                 if (width, height) != (self.target_width, self.target_height) {
                     trace_log(format!("app window geometry {width}x{height}"));
@@ -498,6 +549,8 @@ impl XConnection {
         if self.target != self.root {
             self.select(self.root);
             self.target = self.root;
+        } else if devices_changed {
+            self.select(self.root);
         }
         self.target_width = self.root_width;
         self.target_height = self.root_height;
@@ -558,7 +611,7 @@ impl XConnection {
                         device.sourceid,
                         device.detail,
                         raw_pressure,
-                        pressure_curve(raw_pressure as f32)
+                        pressure_scaled(raw_pressure as f32)
                     ));
                 }
                 match device.evtype {
@@ -641,6 +694,9 @@ pub fn pre_init() {
     }
     unsafe { XCloseDisplay(display) };
 
+    if has_pen {
+        PEN_PRESENT.store(true, Ordering::Relaxed);
+    }
     if has_pen && unsafe { glfwPlatformSupported(GLFW_PLATFORM_X11) } != 0 {
         unsafe { glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11) };
         trace_log("forcing GLFW X11 backend for stylus coordinates");
@@ -784,6 +840,7 @@ impl EvdevDevice {
             return None;
         };
 
+        PEN_PRESENT.store(true, Ordering::Relaxed);
         trace_log(format!("evdev pen: {}", path.display()));
         Some(Self {
             fd,
@@ -1055,9 +1112,22 @@ mod tests {
         assert!((pressure_curve(0.1) - 0.519).abs() < 0.01);
         assert!((pressure_curve(1.0) - 1.0).abs() < 0.001);
 
+        set_pressure_sensitivity(1.0);
         TOUCHING.store(true, Ordering::Relaxed);
         set_pressure(0.1);
         assert!((pressure() - 0.519).abs() < 0.01);
+
+        // Zero sensitivity means pressure no longer narrows the stroke.
+        set_pressure_sensitivity(0.0);
+        set_pressure(0.1);
+        assert!((pressure() - 1.0).abs() < 0.001);
+
+        // Half sensitivity lands halfway between flat and the curve.
+        set_pressure_sensitivity(0.5);
+        set_pressure(0.0);
+        assert!((pressure() - 0.6).abs() < 0.001);
+
+        set_pressure_sensitivity(1.0);
         TOUCHING.store(false, Ordering::Relaxed);
     }
 

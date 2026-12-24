@@ -125,7 +125,9 @@ Open or close a note's whiteboard from the `Board` / `Markdown` switch in the
 editor header. Strokes live in a `note.board.json` sidecar.
 
 The left rail has full-width sliders for pen size, eraser size and board zoom,
-plus a `-` / `Fit` / `+` zoom row where `Fit` resets zoom and pan. Mouse wheel
+plus a `-` / `Fit` / `+` zoom row where `Fit` resets zoom and pan. When a pen
+or eraser device is detected, a `Pressure` slider sets how strongly stylus
+pressure modulates stroke width (`0%` flat, `100%` full response). Mouse wheel
 zooms, right-drag pans. The cursor becomes a size-accurate ring over the canvas.
 Pen pressure follows the stylus with solid, round strokes; the eraser end truly
 removes ink (undoable). `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+S` and `Esc` work inside

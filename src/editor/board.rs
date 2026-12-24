@@ -505,6 +505,7 @@ fn hit(rect: (i32, i32, i32, i32), mx: i32, my: i32) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SideControl {
     PenSlider,
+    PressureSlider,
     EraserSlider,
     ZoomSlider,
     ZoomLess,
@@ -513,8 +514,9 @@ enum SideControl {
 }
 
 // Left rail: full-width sliders for pen/eraser size and zoom, then a tidy
-// minus / fit / plus row. Labels sit above each slider using the same metrics
-// as the renderer, so the rail scales cleanly with the UI text zoom.
+// minus / fit / plus row. When a pen is detected, a pressure response slider
+// appears under the pen size. Labels sit above each slider using the same
+// metrics as the renderer, so the rail scales cleanly with the UI text zoom.
 fn side_controls(rect: (i32, i32, i32, i32)) -> Vec<(SideControl, (i32, i32, i32, i32))> {
     let bar = side_bar_rect(rect);
     let pad = config::scaled_size(12);
@@ -527,9 +529,13 @@ fn side_controls(rect: (i32, i32, i32, i32)) -> Vec<(SideControl, (i32, i32, i32
     let button_h = config::scaled_size(RAIL_BUTTON_H);
     let mut y = bar.1 + pad + small + label_gap;
 
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(7);
     out.push((SideControl::PenSlider, (x, y, w, slider_h)));
     y += slider_h + section_gap + small + label_gap;
+    if crate::stylus::pen_present() {
+        out.push((SideControl::PressureSlider, (x, y, w, slider_h)));
+        y += slider_h + section_gap + small + label_gap;
+    }
     out.push((SideControl::EraserSlider, (x, y, w, slider_h)));
     y += slider_h + section_gap + small + label_gap;
     out.push((SideControl::ZoomSlider, (x, y, w, slider_h)));
@@ -584,6 +590,7 @@ fn slider_drag_id(control: SideControl) -> u8 {
         SideControl::PenSlider => 1,
         SideControl::EraserSlider => 2,
         SideControl::ZoomSlider => 3,
+        SideControl::PressureSlider => 4,
         SideControl::ZoomLess | SideControl::ZoomReset | SideControl::ZoomMore => 0,
     }
 }
@@ -593,6 +600,7 @@ fn control_for_drag(id: u8) -> Option<SideControl> {
         1 => Some(SideControl::PenSlider),
         2 => Some(SideControl::EraserSlider),
         3 => Some(SideControl::ZoomSlider),
+        4 => Some(SideControl::PressureSlider),
         _ => None,
     }
 }
@@ -603,13 +611,17 @@ fn apply_slider(control: SideControl, rect: (i32, i32, i32, i32), mx: i32) {
         SideControl::PenSlider => *PEN_SIZE.write().unwrap() = pen_from_t(t),
         SideControl::EraserSlider => *ERASER_SIZE.write().unwrap() = eraser_from_t(t),
         SideControl::ZoomSlider => set_zoom(t_to_zoom(t)),
+        SideControl::PressureSlider => crate::stylus::set_pressure_sensitivity(t),
         SideControl::ZoomLess | SideControl::ZoomReset | SideControl::ZoomMore => {}
     }
 }
 
 fn apply_side(control: SideControl, rect: (i32, i32, i32, i32), mx: i32) {
     match control {
-        SideControl::PenSlider | SideControl::EraserSlider | SideControl::ZoomSlider => {
+        SideControl::PenSlider
+        | SideControl::PressureSlider
+        | SideControl::EraserSlider
+        | SideControl::ZoomSlider => {
             SLIDER_DRAG.store(slider_drag_id(control), Ordering::Relaxed);
             apply_slider(control, rect, mx);
         }
@@ -1158,6 +1170,11 @@ pub fn draw(d: &mut RaylibDrawHandle) {
                 .expect("side control exists")
         };
         let pen_slider = find(SideControl::PenSlider);
+        let pressure_slider = if crate::stylus::pen_present() {
+            Some(find(SideControl::PressureSlider))
+        } else {
+            None
+        };
         let eraser_slider = find(SideControl::EraserSlider);
         let zoom_slider = find(SideControl::ZoomSlider);
         let pen_size = *PEN_SIZE.read().unwrap();
@@ -1195,6 +1212,29 @@ pub fn draw(d: &mut RaylibDrawHandle) {
             pen_active,
             hit(pen_slider, mx, my),
         );
+
+        if let Some(pressure_slider) = pressure_slider {
+            let pressure = crate::stylus::pressure_sensitivity();
+            draw_rail_caption(
+                &mut d,
+                pressure_slider,
+                "Pressure",
+                &format!("{:.0}%", pressure * 100.0),
+                small,
+                if pen_active {
+                    ui::TEXT
+                } else {
+                    ui::TEXT_SECONDARY
+                },
+            );
+            draw_rail_slider(
+                &mut d,
+                pressure_slider,
+                pressure,
+                pen_active,
+                hit(pressure_slider, mx, my),
+            );
+        }
 
         draw_rail_caption(
             &mut d,

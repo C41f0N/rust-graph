@@ -30,6 +30,16 @@ mod stylus {
     pub fn eraser_selected() -> bool {
         false
     }
+
+    pub fn pen_present() -> bool {
+        false
+    }
+
+    pub fn pressure_sensitivity() -> f32 {
+        1.0
+    }
+
+    pub fn set_pressure_sensitivity(_value: f32) {}
 }
 mod ui;
 
