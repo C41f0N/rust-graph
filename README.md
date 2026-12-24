@@ -129,9 +129,9 @@ plus a `-` / `Fit` / `+` zoom row where `Fit` resets zoom and pan. When a pen
 or eraser device is detected, a `Pressure` slider sets how strongly stylus
 pressure modulates stroke width (`0%` flat, `100%` full response). Mouse wheel
 zooms, right-drag pans. The cursor becomes a size-accurate ring over the canvas.
-Pen pressure follows the stylus with solid, round strokes; the eraser end truly
-removes ink (undoable). `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+S` and `Esc` work inside
-the board too.
+Pen pressure follows the stylus with solid, round, anti-aliased strokes; the
+eraser end truly removes ink (undoable). `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+S`
+and `Esc` work inside the board too.
 
 ## Stylus / touchscreen on Linux
 

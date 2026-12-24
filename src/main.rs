@@ -141,6 +141,7 @@ fn main() {
         .size(width, height)
         .title("Raylib Nodes")
         .resizable()
+        .msaa_4x()
         .build();
     rl.set_exit_key(Some(KeyboardKey::KEY_NULL));
 
